@@ -1,0 +1,99 @@
+<dialogs:ImmersiveDialog xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:dialogs="using:UniGetUI.Avalonia.Views.DialogPages"
+        x:Class="UniGetUI.Avalonia.Views.DialogPages.GitHubReleasesDialog"
+        Title="GitHub Releases"
+        TitleMargin="24,24,0,0"
+        MaxWidth="760"
+        MinWidth="560"
+        MaxHeight="780"
+        MinHeight="420"
+        HorizontalContentAlignment="Stretch"
+        VerticalContentAlignment="Stretch"
+        Background="{DynamicResource AppDialogBackground}">
+
+    <Grid RowDefinitions="*,Auto" Background="{DynamicResource AppDialogBackground}">
+        <ScrollViewer Grid.Row="0" HorizontalScrollBarVisibility="Disabled" Margin="24,12,24,8">
+            <StackPanel Spacing="16">
+
+                <TextBlock x:Name="IntroText" TextWrapping="Wrap" Opacity="0.75" FontSize="13"/>
+
+                <!-- GitHub access token -->
+                <StackPanel Spacing="6">
+                    <TextBlock x:Name="TokenHeading" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="TokenHint" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                        <TextBox x:Name="TokenBox" Grid.Column="0" PasswordChar="&#x2022;" MinHeight="32"/>
+                        <Button x:Name="SaveTokenButton" Grid.Column="1" Classes="secondary-action"/>
+                        <Button x:Name="ClearTokenButton" Grid.Column="2" Classes="secondary-action"/>
+                    </Grid>
+                    <TextBlock x:Name="TokenStatus" FontSize="12" Opacity="0.75" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <!-- Suggestions found in the installed apps' own publisher links -->
+                <StackPanel Spacing="6">
+                    <TextBlock x:Name="SuggestedHeading" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="SuggestedHint" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                    <TextBlock x:Name="SuggestedEmpty" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                    <StackPanel x:Name="SuggestedList" Spacing="4"/>
+                </StackPanel>
+
+                <!-- Tracked repositories -->
+                <StackPanel Spacing="6">
+                    <TextBlock x:Name="TrackedHeading" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="TrackedEmpty" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                    <StackPanel x:Name="TrackedList" Spacing="6"/>
+                </StackPanel>
+
+                <!-- Bind / edit form -->
+                <Border Background="{DynamicResource AppDialogDarkBackground}" CornerRadius="8" Padding="14">
+                    <StackPanel Spacing="8">
+                        <TextBlock x:Name="FormHeading" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="AppLabel" FontSize="12" Opacity="0.75"/>
+                        <TextBox x:Name="AppFilterBox" MinHeight="32"/>
+                        <ComboBox x:Name="AppCombo" HorizontalAlignment="Stretch" MinHeight="32"/>
+                        <TextBlock x:Name="RepoLabel" FontSize="12" Opacity="0.75" Margin="0,4,0,0"/>
+                        <TextBox x:Name="RepoBox" MinHeight="32"/>
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                            <Button x:Name="CheckButton" Grid.Column="0" Classes="accent" MinWidth="110" Height="32"
+                                    HorizontalContentAlignment="Center"/>
+                            <TextBlock x:Name="CheckStatus" Grid.Column="1" VerticalAlignment="Center"
+                                       TextWrapping="Wrap" FontSize="12" Opacity="0.8"/>
+                        </Grid>
+
+                        <StackPanel x:Name="PreviewPanel" Spacing="6" IsVisible="False">
+                            <TextBlock x:Name="PreviewTitle" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="PreviewSummary" TextWrapping="Wrap" FontSize="12" Opacity="0.8"/>
+                            <TextBlock x:Name="AssetLabel" FontSize="12" Opacity="0.75"/>
+                            <ComboBox x:Name="AssetCombo" HorizontalAlignment="Stretch" MinHeight="32"/>
+                            <TextBlock x:Name="AssetHint" TextWrapping="Wrap" FontSize="12" Opacity="0.75"/>
+                        </StackPanel>
+
+                        <CheckBox x:Name="PreReleaseCheck"/>
+                        <CheckBox x:Name="UnsignedCheck"/>
+
+                        <StackPanel Spacing="4">
+                            <TextBlock x:Name="InstallArgsLabel" FontSize="12" Opacity="0.75"/>
+                            <TextBox x:Name="InstallArgsBox" MinHeight="32"/>
+                            <TextBlock x:Name="UninstallArgsLabel" FontSize="12" Opacity="0.75"/>
+                            <TextBox x:Name="UninstallArgsBox" MinHeight="32"/>
+                        </StackPanel>
+
+                        <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="8" Margin="0,4,0,0">
+                            <Button x:Name="SaveBindingButton" Grid.Column="0" Classes="accent" MinWidth="130" Height="32"
+                                    HorizontalContentAlignment="Center"/>
+                            <Button x:Name="ResetFormButton" Grid.Column="1" Classes="secondary-action" Height="32"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" Background="{DynamicResource AppDialogDarkBackground}" CornerRadius="0,0,8,8">
+            <Grid ColumnDefinitions="*" Margin="24,12">
+                <Button x:Name="CloseButton" HorizontalAlignment="Right" MinWidth="120" Height="32"
+                        CornerRadius="4" HorizontalContentAlignment="Center"/>
+            </Grid>
+        </Border>
+    </Grid>
+</dialogs:ImmersiveDialog>

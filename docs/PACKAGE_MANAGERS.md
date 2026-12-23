@@ -67,6 +67,22 @@ macOS, the first terminal emulator UniGetUI finds on Linux).
 Installer packages published by your organization (`.msi`, `.exe`, `.pkg`, `.dmg`) need no package
 manager: see [WINDOWS_INSTALLER_FEEDS.md](WINDOWS_INSTALLER_FEEDS.md) and [PKG_FEEDS.md](PKG_FEEDS.md).
 
+## GitHub Releases
+
+**Nothing to install.** GitHub Releases is UniGetUI's own source for apps published on GitHub. It
+follows the releases of the repositories bound to installed apps, picks the `.exe` or `.msi` asset
+that fits this computer, and installs, updates and uninstalls it the way installer packages are
+handled: the download is checked against the SHA-256 GitHub publishes and its Authenticode
+signature, then run silently.
+
+Open the **GitHub Releases** page to bind an installed app to a repository: pick the app from the
+list of installed programs and paste its repository address, or accept one of the suggested
+repositories found in the apps' own publisher links. On the same page you can change how a
+repository is followed (stable or pre-release channel, asset, architecture, silent switches, and
+whether unsigned installers are allowed) and set a GitHub access token. The token is optional; it
+raises the API rate limit from 60 to 5000 requests per hour and is kept in the Windows Credential
+Manager.
+
 ## WinGet
 
 **Nothing to install.** WinGet is part of App Installer, which Windows 11 and current versions of

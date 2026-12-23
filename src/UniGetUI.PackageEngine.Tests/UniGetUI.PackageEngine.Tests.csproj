@@ -60,6 +60,7 @@
         <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.Scoop\UniGetUI.PackageEngine.Managers.Scoop.csproj" />
         <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.WinGet\UniGetUI.PackageEngine.Managers.WinGet.csproj" />
         <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.WinInstaller\UniGetUI.PackageEngine.Managers.WinInstaller.csproj" />
+        <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.GitHubReleases\UniGetUI.PackageEngine.Managers.GitHubReleases.csproj" />
     </ItemGroup>
 
     <ItemGroup>

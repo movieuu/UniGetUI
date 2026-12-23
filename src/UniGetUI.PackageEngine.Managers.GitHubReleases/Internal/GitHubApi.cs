@@ -1,0 +1,266 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using UniGetUI.Core.Data;
+using UniGetUI.Core.Logging;
+using UniGetUI.Core.Tools;
+
+namespace UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
+
+public sealed class GitHubRelease
+{
+    [JsonPropertyName("tag_name")]
+    public string TagName { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("draft")]
+    public bool Draft { get; set; }
+
+    [JsonPropertyName("prerelease")]
+    public bool Prerelease { get; set; }
+
+    [JsonPropertyName("published_at")]
+    public DateTimeOffset? PublishedAt { get; set; }
+
+    [JsonPropertyName("html_url")]
+    public string? HtmlUrl { get; set; }
+
+    [JsonPropertyName("body")]
+    public string? Body { get; set; }
+
+    [JsonPropertyName("assets")]
+    public GitHubAsset[] Assets { get; set; } = [];
+}
+
+public sealed class GitHubAsset
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("browser_download_url")]
+    public string BrowserDownloadUrl { get; set; } = "";
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
+
+    [JsonPropertyName("digest")]
+    public string? Digest { get; set; }
+
+    [JsonPropertyName("content_type")]
+    public string? ContentType { get; set; }
+
+    /// <summary>The SHA-256 GitHub computed for the asset, when it publishes one ("sha256:...").</summary>
+    [JsonIgnore]
+    public string? Sha256 =>
+        Digest is { } digest && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+            ? digest["sha256:".Length..].Trim().ToLowerInvariant()
+            : null;
+}
+
+public sealed class GitHubRepoInfo
+{
+    [JsonPropertyName("full_name")]
+    public string FullName { get; set; } = "";
+
+    [JsonPropertyName("description")]
+    public string? Description { get; set; }
+
+    [JsonPropertyName("html_url")]
+    public string? HtmlUrl { get; set; }
+
+    [JsonPropertyName("default_branch")]
+    public string? DefaultBranch { get; set; }
+
+    [JsonPropertyName("pushed_at")]
+    public DateTimeOffset? PushedAt { get; set; }
+
+    [JsonPropertyName("stargazers_count")]
+    public int StargazersCount { get; set; }
+
+    [JsonPropertyName("private")]
+    public bool Private { get; set; }
+
+    [JsonPropertyName("owner")]
+    public GitHubOwner? Owner { get; set; }
+}
+
+public sealed class GitHubOwner
+{
+    [JsonPropertyName("login")]
+    public string? Login { get; set; }
+
+    [JsonPropertyName("avatar_url")]
+    public string? AvatarUrl { get; set; }
+}
+
+public sealed class GitHubSearchResults
+{
+    [JsonPropertyName("items")]
+    public GitHubRepoInfo[] Items { get; set; } = [];
+}
+
+[JsonSourceGenerationOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(GitHubBinding[]))]
+[JsonSerializable(typeof(GitHubRelease[]))]
+[JsonSerializable(typeof(GitHubRepoInfo))]
+[JsonSerializable(typeof(GitHubSearchResults))]
+internal partial class GitHubJsonContext : JsonSerializerContext;
+
+public sealed class GitHubNotFoundException(string message) : Exception(message);
+
+public sealed class GitHubAuthenticationException(string message) : Exception(message);
+
+public sealed class GitHubRateLimitException(string message, DateTimeOffset? resetAt) : Exception(message)
+{
+    public DateTimeOffset? ResetAt { get; } = resetAt;
+}
+
+/// <summary>
+/// A small read-only client for the GitHub REST API. Responses are cached in memory per
+/// repository and revalidated with ETags; when GitHub cannot be reached the last known answer
+/// is reused so installed apps keep their state.
+/// </summary>
+public static class GitHubClient
+{
+    public static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
+    private const string ApiBase = "https://api.github.com";
+
+    private sealed record Cached<T>(T Value, string? ETag, DateTimeOffset FetchedAt);
+
+    private static readonly ConcurrentDictionary<string, Cached<IReadOnlyList<GitHubRelease>>> ReleasesCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, Cached<GitHubRepoInfo>> RepoCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void ForgetCached()
+    {
+        ReleasesCache.Clear();
+        RepoCache.Clear();
+    }
+
+    /// <summary>The releases of a repository, newest first, drafts removed.</summary>
+    public static IReadOnlyList<GitHubRelease> GetReleases(string repository, bool forceRefresh = false)
+    {
+        if (ReleasesCache.TryGetValue(repository, out Cached<IReadOnlyList<GitHubRelease>>? cached)
+            && !forceRefresh && DateTimeOffset.UtcNow - cached.FetchedAt < CacheLifetime)
+            return cached.Value;
+
+        try
+        {
+            (byte[]? json, string? etag) = Get($"{ApiBase}/repos/{repository}/releases?per_page=30", cached?.ETag);
+            if (json is null)
+            {
+                ReleasesCache[repository] = cached! with { FetchedAt = DateTimeOffset.UtcNow };
+                return cached!.Value;
+            }
+            GitHubRelease[] releases = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubReleaseArray) ?? [];
+            IReadOnlyList<GitHubRelease> value = releases.Where(release => !release.Draft).ToArray();
+            ReleasesCache[repository] = new Cached<IReadOnlyList<GitHubRelease>>(value, etag, DateTimeOffset.UtcNow);
+            return value;
+        }
+        catch (Exception ex) when (ex is not GitHubNotFoundException and not GitHubAuthenticationException and not GitHubRateLimitException)
+        {
+            if (cached is not null)
+            {
+                Logger.Warn($"GitHub releases of {repository} could not be refreshed ({ex.Message}); using the last known list.");
+                return cached.Value;
+            }
+            throw;
+        }
+    }
+
+    public static GitHubRepoInfo GetRepo(string repository, bool forceRefresh = false)
+    {
+        if (RepoCache.TryGetValue(repository, out Cached<GitHubRepoInfo>? cached)
+            && !forceRefresh && DateTimeOffset.UtcNow - cached.FetchedAt < CacheLifetime)
+            return cached.Value;
+
+        try
+        {
+            (byte[]? json, string? etag) = Get($"{ApiBase}/repos/{repository}", cached?.ETag);
+            if (json is null)
+            {
+                RepoCache[repository] = cached! with { FetchedAt = DateTimeOffset.UtcNow };
+                return cached!.Value;
+            }
+            GitHubRepoInfo info = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubRepoInfo)
+                ?? throw new InvalidDataException($"GitHub returned an empty repository description for {repository}.");
+            RepoCache[repository] = new Cached<GitHubRepoInfo>(info, etag, DateTimeOffset.UtcNow);
+            return info;
+        }
+        catch (Exception ex) when (ex is not GitHubNotFoundException and not GitHubAuthenticationException and not GitHubRateLimitException)
+        {
+            if (cached is not null)
+            {
+                Logger.Warn($"GitHub repository {repository} could not be refreshed ({ex.Message}); using the last known details.");
+                return cached.Value;
+            }
+            throw;
+        }
+    }
+
+    /// <summary>Searches public repositories by name, most starred first.</summary>
+    public static IReadOnlyList<GitHubRepoInfo> SearchRepositories(string query, int limit = 10)
+    {
+        int perPage = Math.Clamp(limit, 1, 30);
+        string url = $"{ApiBase}/search/repositories?q={Uri.EscapeDataString(query)}&sort=stars&order=desc&per_page={perPage}";
+        (byte[]? json, _) = Get(url, null);
+        GitHubSearchResults? results = json is null
+            ? null
+            : JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubSearchResults);
+        return results?.Items ?? [];
+    }
+
+    /// <summary>Returns the response body, or null when GitHub answered 304 Not Modified.</summary>
+    private static (byte[]? Body, string? ETag) Get(string url, string? etag)
+    {
+        using HttpClient client = new(CoreTools.GenericHttpClientParameters);
+        client.Timeout = RequestTimeout;
+        using HttpRequestMessage request = new(HttpMethod.Get, url);
+        request.Headers.UserAgent.ParseAdd(CoreData.UserAgentString);
+        request.Headers.Accept.ParseAdd("application/vnd.github+json");
+        request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+        if (GitHubTokenStore.GetToken() is { } token)
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (!string.IsNullOrEmpty(etag))
+            request.Headers.IfNoneMatch.ParseAdd(etag);
+
+        using HttpResponseMessage response = client.Send(request, HttpCompletionOption.ResponseContentRead);
+        if (response.StatusCode == HttpStatusCode.NotModified)
+            return (null, etag);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new GitHubNotFoundException("The GitHub repository was not found. Check the address, and that it is public.");
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+            throw new GitHubAuthenticationException("GitHub rejected the access token. Update or remove it on the GitHub Releases page.");
+        if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests && IsRateLimited(response))
+            throw RateLimited(response);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"GitHub answered {(int)response.StatusCode} {response.ReasonPhrase}.");
+
+        byte[] body = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+        string? newETag = response.Headers.ETag?.Tag;
+        return (body, newETag);
+    }
+
+    private static bool IsRateLimited(HttpResponseMessage response) =>
+        response.StatusCode == HttpStatusCode.TooManyRequests
+        || (response.Headers.TryGetValues("x-ratelimit-remaining", out IEnumerable<string>? remaining)
+            && remaining.FirstOrDefault() == "0");
+
+    private static GitHubRateLimitException RateLimited(HttpResponseMessage response)
+    {
+        DateTimeOffset? resetAt = null;
+        if (response.Headers.TryGetValues("x-ratelimit-reset", out IEnumerable<string>? reset)
+            && long.TryParse(reset.FirstOrDefault(), out long seconds))
+            resetAt = DateTimeOffset.FromUnixTimeSeconds(seconds);
+        bool authenticated = GitHubTokenStore.GetToken() is not null;
+        string when = resetAt is { } at ? $" It resets at {at.ToLocalTime():HH:mm}." : "";
+        string hint = authenticated
+            ? " The token in use is limited; try again later."
+            : " Add a GitHub access token on the GitHub Releases page to raise the limit from 60 to 5000 requests per hour.";
+        return new GitHubRateLimitException($"GitHub's API rate limit was reached.{when}{hint}", resetAt);
+    }
+}

@@ -13,6 +13,7 @@ using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
 #if WINDOWS
 using UniGetUI.PackageEngine.Managers.ChocolateyManager;
+using UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 using UniGetUI.PackageEngine.Managers.MicrosoftStoreManager;
 using UniGetUI.PackageEngine.Managers.PowerShellManager;
 using UniGetUI.PackageEngine.Managers.ScoopManager;
@@ -44,6 +45,7 @@ namespace UniGetUI.PackageEngine
         public static readonly Scoop? Scoop = Create(() => new Scoop());
         public static readonly Chocolatey? Chocolatey = Create(() => new Chocolatey());
         public static readonly WinInstaller? WinInstaller = Create(() => new WinInstaller());
+        public static readonly GitHubReleases? GitHubReleases = Create(() => new GitHubReleases());
 #endif
         public static readonly Npm? Npm = Create(() => new Npm());
         public static readonly Bun? Bun = Create(() => new Bun());
@@ -117,7 +119,7 @@ namespace UniGetUI.PackageEngine
         {
             List<IPackageManager?> candidates = [Npm, Bun, Pip, Uv, Cargo, Vcpkg, DotNet, PowerShell7];
 #if WINDOWS
-            candidates.InsertRange(0, [WinGet, MicrosoftStore, WinInstaller, Scoop, Chocolatey]);
+            candidates.InsertRange(0, [WinGet, MicrosoftStore, WinInstaller, GitHubReleases, Scoop, Chocolatey]);
             candidates.Add(PowerShell);
             if (WinGet is not null && MicrosoftStore is not null)
             {

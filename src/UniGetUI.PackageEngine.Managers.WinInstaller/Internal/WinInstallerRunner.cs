@@ -37,7 +37,10 @@ internal static class WinInstallerRunner
             await FeedStaging.StageAsync(item.Location, item.Size, staged, log, progress, cancellationToken);
             using var held = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read);
             FeedStaging.VerifyHash(item.Sha256, staged);
-            VerifyIdentity(item, staged);
+            if (item.Location.IsFile)
+                VerifyIdentity(item, staged);
+            else
+                item = AdoptStagedIdentity(item, staged, log);
             VerifySignature(staged, allowUnsigned, log);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -82,6 +85,71 @@ internal static class WinInstallerRunner
         if (!string.Equals(metadata.Id, item.Id, StringComparison.OrdinalIgnoreCase) || metadata.Version != item.Version)
             throw new InvalidDataException(
                 $"The installer is {metadata.Id} {metadata.Version}, but the feed announced {item.Id} {item.Version}. Reload the feed, then try again.");
+    }
+
+    /// <summary>
+    /// A package downloaded from a remote feed (such as a GitHub release) announces no installer
+    /// technology or silent switches: read them from the downloaded file, keeping the identity
+    /// and overrides the feed already stated.
+    /// </summary>
+    internal static WinFeedItem AdoptStagedIdentity(WinFeedItem item, string staged, Action<string> log)
+    {
+        InstallerMetadata? metadata = null;
+        Exception? failure = null;
+        // First let the file state its own version; when it states none, fall back to the version
+        // the feed announced, so an installer without a version resource can still be installed.
+        foreach (string? version in new[] { (string?)null, item.Version })
+        {
+            try
+            {
+                metadata = ReadStaged(staged, item, version);
+                break;
+            }
+            catch (Exception ex) when (WinFeed.IsUnreadable(ex) || ex is InvalidDataException or BadImageFormatException or ArgumentException or System.Runtime.InteropServices.COMException)
+            {
+                failure ??= ex;
+            }
+        }
+        if (metadata is null)
+        {
+            if (item.Details.InstallArguments is null)
+                throw new InvalidDataException(
+                    $"The downloaded installer could not be read ({failure?.Message}), and no silent switches are known for it. "
+                    + "Set its silent switches as installArguments for this package.");
+            log($"The downloaded installer could not be read ({failure?.Message}); installing it with the details declared for this package.");
+            return item;
+        }
+
+        CoreTools.Version found = CoreTools.VersionStringToStruct(metadata.Version);
+        CoreTools.Version announced = CoreTools.VersionStringToStruct(item.Version);
+        if (found != CoreTools.Version.Null && announced != CoreTools.Version.Null && found.CompareTo(announced) != 0)
+            log($"The installer reports version {metadata.Version}, while the release announces {item.Version}.");
+        return item with
+        {
+            Details = metadata.Details,
+            Architectures = item.Architectures.Count > 0 ? item.Architectures : metadata.Architectures,
+        };
+    }
+
+    private static InstallerMetadata ReadStaged(string staged, WinFeedItem item, string? version)
+    {
+        InstallerDetails declared = item.Details;
+        var manifest = new InstallerManifest
+        {
+            Id = item.Id,
+            Version = version,
+            Publisher = declared.Publisher,
+            UpgradeCode = declared.UpgradeCode,
+            UninstallKey = declared.UninstallKey,
+            DisplayName = declared.DisplayName,
+            InstallArguments = declared.InstallArguments,
+            UninstallArguments = declared.UninstallArguments,
+            Scope = declared.Scope,
+        };
+        string stem = Path.GetFileNameWithoutExtension(staged);
+        return InstallerFile.IsMsi(staged)
+            ? InstallerFile.FromMsi(MsiDatabase.Read(staged), manifest, stem)
+            : InstallerFile.FromExe(PeReader.Read(staged), manifest, stem);
     }
 
     internal static void VerifySignature(string staged, bool allowUnsigned, Action<string> log)

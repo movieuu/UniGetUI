@@ -603,12 +603,42 @@ public sealed partial class PackageManagerPage : UserControl, ISettingsPage
                 ExtraControls.Children.Add(BuildVcpkgRootCard());
                 break;
 
+            case "GitHub Releases":
+                disableNotifsCard.CornerRadius = new CornerRadius(8, 8, 0, 0);
+                disableNotifsCard.BorderThickness = new Thickness(1, 1, 1, 0);
+                ExtraControls.Children.Add(disableNotifsCard);
+                ExtraControls.Children.Add(BuildGitHubReleasesCard());
+                break;
+
             default:
                 disableNotifsCard.CornerRadius = new CornerRadius(8);
                 disableNotifsCard.BorderThickness = new Thickness(1);
                 ExtraControls.Children.Add(disableNotifsCard);
                 break;
         }
+    }
+
+    private ButtonCard BuildGitHubReleasesCard()
+    {
+        var card = new ButtonCard
+        {
+            Text = CoreTools.Translate("Tracked GitHub repositories"),
+            Description = CoreTools.Translate(
+                "Bind installed apps to the GitHub repositories they come from, and choose which release asset, channel and silent switches to use."
+            ),
+            ButtonText = CoreTools.Translate("Manage repositories..."),
+            CornerRadius = new CornerRadius(0, 0, 8, 8),
+            BorderThickness = new Thickness(1, 0, 1, 1),
+        };
+        card.Click += async (_, _) =>
+        {
+            if (TopLevel.GetTopLevel(this) is UniGetUI.Avalonia.Views.MainWindow window)
+            {
+                await new GitHubReleasesDialog().ShowDialog(window);
+                _ = ViewModel.ReloadManagerCommand.ExecuteAsync(null);
+            }
+        };
+        return card;
     }
 
     private SettingsCard BuildPythonEnvironmentsCard()
