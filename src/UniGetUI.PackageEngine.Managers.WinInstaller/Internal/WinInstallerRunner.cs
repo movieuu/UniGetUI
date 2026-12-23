@@ -28,7 +28,7 @@ internal static class WinInstallerRunner
     internal static TimeSpan UninstallPollInterval { get; set; } = TimeSpan.FromSeconds(2);
 
     public static async Task<OperationVeredict> InstallAsync(WinFeedItem item, bool allowUnsigned, Action<string> log,
-        Action<OperationProgress> progress, CancellationToken cancellationToken)
+        Action<OperationProgress> progress, CancellationToken cancellationToken, bool adoptStagedIdentity = false)
     {
         string staging = Directory.CreateTempSubdirectory("UniGetUI-installer-").FullName;
         try
@@ -39,7 +39,7 @@ internal static class WinInstallerRunner
             FeedStaging.VerifyHash(item.Sha256, staged);
             if (item.Location.IsFile)
                 VerifyIdentity(item, staged);
-            else
+            else if (adoptStagedIdentity)
                 item = AdoptStagedIdentity(item, staged, log);
             VerifySignature(staged, allowUnsigned, log);
 

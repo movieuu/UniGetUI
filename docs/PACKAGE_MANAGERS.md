@@ -72,16 +72,20 @@ manager: see [WINDOWS_INSTALLER_FEEDS.md](WINDOWS_INSTALLER_FEEDS.md) and [PKG_F
 **Nothing to install.** GitHub Releases is UniGetUI's own source for apps published on GitHub. It
 follows the releases of the repositories bound to installed apps, picks the `.exe` or `.msi` asset
 that fits this computer, and installs, updates and uninstalls it the way installer packages are
-handled: the download is checked against the SHA-256 GitHub publishes and its Authenticode
-signature, then run silently.
+handled: the download is checked against the SHA-256 GitHub publishes for the asset (when the
+release provides a digest) and its Authenticode signature, then run silently. Portable `.zip`
+archives are not installed.
 
 Open the **GitHub Releases** page to bind an installed app to a repository: pick the app from the
 list of installed programs and paste its repository address, or accept one of the suggested
 repositories found in the apps' own publisher links. On the same page you can change how a
 repository is followed (stable or pre-release channel, asset, architecture, silent switches, and
-whether unsigned installers are allowed) and set a GitHub access token. The token is optional; it
-raises the API rate limit from 60 to 5000 requests per hour and is kept in the Windows Credential
-Manager.
+whether unsigned installers are allowed) and set a GitHub access token. A hand-picked asset is
+saved as a version-independent rule (the version digits in its file name become wildcards), so the
+same variant keeps being chosen when a later release changes the version number; if that rule no
+longer matches an asset the app reports it instead of silently installing something else. The token
+is optional; it raises the API rate limit from 60 to 5000 requests per hour and is kept in the
+Windows Credential Manager.
 
 ## WinGet
 

@@ -634,8 +634,14 @@ public sealed partial class PackageManagerPage : UserControl, ISettingsPage
         {
             if (TopLevel.GetTopLevel(this) is UniGetUI.Avalonia.Views.MainWindow window)
             {
-                await new GitHubReleasesDialog().ShowDialog(window);
-                _ = ViewModel.ReloadManagerCommand.ExecuteAsync(null);
+                GitHubReleasesDialog dialog = new();
+                await dialog.ShowDialog(window);
+                // GitHub Releases is always "ready", so ReloadManagerCommand would be a no-op.
+                // Reload the Installed/Updates loaders explicitly when a binding changed.
+                if (dialog.BindingsChanged && window.DataContext is MainWindowViewModel mainViewModel)
+                    mainViewModel.ReloadPagesAfterManagerExecutableChanged();
+                else
+                    _ = ViewModel.ReloadManagerCommand.ExecuteAsync(null);
             }
         };
         return card;

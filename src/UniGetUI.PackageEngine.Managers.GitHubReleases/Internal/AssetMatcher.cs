@@ -17,8 +17,9 @@ public static class AssetMatcher
 
     private static readonly string[] WindowsInstallerExtensions = [".msi", ".exe"];
 
-    // Ranked: when a release offers several formats, the earlier one wins.
-    private static readonly string[] WindowsFormats = [".msi", ".exe", ".zip"];
+    // Ranked: when a release offers several formats, the earlier one wins. Portable archives
+    // (.zip) are intentionally absent: this manager only installs native Windows installers.
+    private static readonly string[] WindowsFormats = [".msi", ".exe"];
 
     private static readonly Dictionary<string, string[]> ArchAliases = new(StringComparer.Ordinal)
     {
@@ -43,6 +44,16 @@ public static class AssetMatcher
 
     private static readonly Regex ExtensionPattern = new(@"\.[^./]+$", RegexOptions.CultureInvariant);
 
+    private static readonly Regex ForeignOsKeyword = WordBoundary(
+        OsKeywords.Where(pair => pair.Key != Windows).SelectMany(pair => pair.Value));
+
+    // A version-like token inside an asset name: "1.2.3", "0.103.3551.0", "2", "v3.1".
+    // Architecture tokens such as "x64", "win64" or "x86_64" are not matched because their digits
+    // are preceded by a letter.
+    private static readonly Regex VersionToken = new(
+        @"(?<![A-Za-z0-9])v?\d+(?:\.\d+)*(?![A-Za-z0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     /// <summary>The architecture name used by the matching rules for the computer running UniGetUI.</summary>
     public static string CurrentArchitecture => RuntimeInformation.OSArchitecture switch
     {
@@ -60,6 +71,40 @@ public static class AssetMatcher
 
     public static bool IsSupportedInstaller(string name) =>
         WindowsInstallerExtensions.Any(extension => name.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether an asset name states an operating system other than Windows.</summary>
+    public static bool IsForeignPlatform(string name) => ForeignOsKeyword.IsMatch(name);
+
+    /// <summary>
+    /// Builds a stable regular expression that keeps selecting the same asset variant (same
+    /// prefix/suffix/architecture) after the version number in its file name changes. For
+    /// example "PowerToysSetup-0.103.3551.0-x64.exe" becomes
+    /// "^PowerToysSetup-\d+(?:\.\d+)*-x64\.exe$".
+    /// </summary>
+    public static string BuildStablePattern(string assetName)
+    {
+        string name = assetName.Trim();
+        if (name.Length == 0)
+            return "";
+        int extensionAt = name.LastIndexOf('.');
+        string stem = extensionAt > 0 ? name[..extensionAt] : name;
+        string extension = extensionAt > 0 ? name[extensionAt..] : "";
+        MatchCollection versions = VersionToken.Matches(stem);
+        if (versions.Count == 0)
+            return "^" + Regex.Escape(name) + "$";
+        System.Text.StringBuilder pattern = new("^");
+        int position = 0;
+        foreach (Match version in versions)
+        {
+            pattern.Append(Regex.Escape(stem[position..version.Index]));
+            pattern.Append(@"\d+(?:\.\d+)*");
+            position = version.Index + version.Length;
+        }
+        pattern.Append(Regex.Escape(stem[position..]));
+        pattern.Append(Regex.Escape(extension));
+        pattern.Append('$');
+        return pattern.ToString();
+    }
 
     public static bool IsValidPattern(string pattern, string mode)
     {
@@ -134,7 +179,7 @@ public static class AssetMatcher
 
         // An asset that names another operating system is never selected, even when its extension
         // is one Windows also uses (a "mac-x64.zip" is not a Windows package).
-        Regex foreignKeyword = WordBoundary(OsKeywords.Where(pair => pair.Key != Windows).SelectMany(pair => pair.Value));
+        Regex foreignKeyword = ForeignOsKeyword;
 
         List<(ReleaseAsset Asset, int ExtensionRank, int PreferenceRank, int Specificity)> candidates = [];
         foreach (ReleaseAsset asset in assets)
@@ -187,7 +232,7 @@ public static class AssetMatcher
 
     /// <summary>
     /// Picks the release asset with an explicitly chosen extension and architecture. An asset
-    /// naming an incompatible architecture stays rejected; another OS is the user's explicit choice.
+    /// naming an incompatible architecture or another operating system is rejected.
     /// </summary>
     public static ReleaseAsset? ForExtension(IReadOnlyList<ReleaseAsset> assets, string extension, string architecture)
     {
@@ -202,7 +247,7 @@ public static class AssetMatcher
         foreach (ReleaseAsset asset in assets)
         {
             string name = asset.Name.ToLowerInvariant();
-            if (!name.EndsWith(normalized, StringComparison.Ordinal))
+            if (!name.EndsWith(normalized, StringComparison.Ordinal) || IsForeignPlatform(asset.Name))
                 continue;
             string[] mentioned = Mentions(name, AllArchitectureAliases);
             bool matches = aliases.Any(mentioned.Contains);
@@ -262,7 +307,8 @@ public static class AssetMatcher
             string name = asset.Name.ToLowerInvariant();
             if (normalizedExtension is not null && !name.EndsWith(normalizedExtension, StringComparison.Ordinal))
                 return false;
-            return test.IsMatch(asset.Name) && AssetMatchesArchitecture(asset.Name, architecture);
+            return test.IsMatch(asset.Name) && !IsForeignPlatform(asset.Name)
+                && AssetMatchesArchitecture(asset.Name, architecture);
         }).ToArray();
 
         ReleaseAsset[] matched = Matches(expression);
@@ -276,26 +322,33 @@ public static class AssetMatcher
         IReadOnlyList<ReleaseAsset> assets, string pattern, string mode, string architecture, string? extension = null) =>
         MatchingPatternAssets(assets, pattern, mode, architecture, extension).FirstOrDefault();
 
-    /// <summary>Selects the asset for a binding: its pattern or extension override, else the platform rules.</summary>
+    /// <summary>
+    /// Selects the asset for a binding. An explicit pattern or extension override is fail-closed:
+    /// when it matches nothing the result is null, never a silent fall back to the automatic pick.
+    /// </summary>
     public static ReleaseAsset? Select(IReadOnlyList<ReleaseAsset> assets, GitHubBinding binding)
     {
         string architecture = ResolveArchitecture(binding.Architecture);
-        if (!string.IsNullOrWhiteSpace(binding.AssetPattern) && IsValidPattern(binding.AssetPattern, binding.AssetPatternMode))
+        if (!string.IsNullOrWhiteSpace(binding.AssetPattern))
         {
-            ReleaseAsset? byPattern = ForPattern(assets, binding.AssetPattern, binding.AssetPatternMode, architecture, binding.AssetExtension);
-            if (byPattern is not null)
-                return byPattern;
+            if (!IsValidPattern(binding.AssetPattern, binding.AssetPatternMode))
+                return null;
+            return ForPattern(assets, binding.AssetPattern, binding.AssetPatternMode, architecture, binding.AssetExtension);
         }
         if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
-        {
-            ReleaseAsset? byExtension = ForExtension(assets, binding.AssetExtension, architecture);
-            if (byExtension is not null)
-                return byExtension;
-        }
-        return ForPlatform(assets, architecture, binding.AssetExtension);
+            return ForExtension(assets, binding.AssetExtension, architecture);
+        return ForPlatform(assets, architecture);
     }
 
-    /// <summary>Every Windows installer asset of a release, for the binding dialog's asset picker.</summary>
-    public static IReadOnlyList<ReleaseAsset> WindowsInstallers(IReadOnlyList<ReleaseAsset> assets) =>
-        assets.Where(asset => IsSupportedInstaller(asset.Name)).ToArray();
+    /// <summary>
+    /// Every Windows installer asset of a release that fits the given architecture and does not
+    /// name another operating system, for the binding dialog's asset picker.
+    /// </summary>
+    public static IReadOnlyList<ReleaseAsset> WindowsInstallers(IReadOnlyList<ReleaseAsset> assets, string? architecture = null)
+    {
+        string resolved = ResolveArchitecture(architecture);
+        return assets.Where(asset => IsSupportedInstaller(asset.Name)
+            && !IsForeignPlatform(asset.Name)
+            && AssetMatchesArchitecture(asset.Name, resolved)).ToArray();
+    }
 }

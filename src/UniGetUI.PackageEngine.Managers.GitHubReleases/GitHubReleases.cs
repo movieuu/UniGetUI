@@ -27,6 +27,7 @@ public sealed class GitHubReleases : PackageManager
     private readonly Lock _entryLock = new();
     private IReadOnlyList<GitHubFeedEntry>? _entries;
     private DateTimeOffset _entriesAt;
+    private bool _forceRefresh;
 
     public GitHubReleases()
     {
@@ -97,9 +98,14 @@ public sealed class GitHubReleases : PackageManager
 
     public override void RefreshPackageIndexes()
     {
-        GitHubClient.ForgetCached();
+        // Only the parsed results are dropped. The HTTP response cache (and its ETags) stays:
+        // the next scan revalidates with If-None-Match, reuses a 304 answer, and can fall back to
+        // the last known release list when GitHub is unreachable.
         lock (_entryLock)
+        {
             _entries = null;
+            _forceRefresh = true;
+        }
         ((BaseSourceHelper)SourcesHelper).RefreshSources();
     }
 
@@ -113,7 +119,7 @@ public sealed class GitHubReleases : PackageManager
     }
 
     internal IComparer<string> VersionOrder =>
-        Comparer<string>.Create((left, right) => CompareVersions(left, right) ?? string.CompareOrdinal(left, right));
+        Comparer<string>.Create((left, right) => GitHubVersion.Compare(left, right) ?? string.CompareOrdinal(left, right));
 
     /// <summary>
     /// Checks what a binding resolves to right now, for the binding dialog: the repository, its
@@ -146,7 +152,7 @@ public sealed class GitHubReleases : PackageManager
             return new GitHubBindingPreview(true, repository, info, entry.Version, entry.Release?.TagName,
                 entry.Release?.Name, entry.Release?.Body, entry.Release?.HtmlUrl, entry.Release?.PublishedAt,
                 entry.Release?.Prerelease is true, entry.Asset, entry.Problem,
-                AssetMatcher.WindowsInstallers(assets), assets, null);
+                AssetMatcher.WindowsInstallers(assets, AssetMatcher.ResolveArchitecture(binding.Architecture)), assets, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -161,7 +167,7 @@ public sealed class GitHubReleases : PackageManager
         GitHubFeedEntry entry = Resolve(binding);
         (ArpEntry Entry, string InstalledVersion)? installed = FindInstalled(binding);
         bool hasUpdate = installed is not null && entry.Installable
-            && CompareVersions(entry.Version, installed.Value.InstalledVersion) is > 0;
+            && GitHubVersion.Compare(entry.Version, installed.Value.InstalledVersion) is > 0;
         return new GitHubBindingStatus(
             installed?.InstalledVersion,
             entry.Installable ? entry.Version : null,
@@ -175,42 +181,50 @@ public sealed class GitHubReleases : PackageManager
     /// <summary>Resolves every binding to its release and asset, fetching in parallel.</summary>
     internal IReadOnlyList<GitHubFeedEntry> ListEntries(bool currentOnly = false)
     {
+        bool forceRefresh;
         lock (_entryLock)
         {
             if (!currentOnly && _entries is not null && DateTimeOffset.UtcNow - _entriesAt < EntryLifetime)
                 return _entries;
+            forceRefresh = _forceRefresh;
+            _forceRefresh = false;
         }
 
         IReadOnlyList<GitHubBinding> bindings = GitHubBindingStore.Load();
         GitHubFeedEntry[] entries = new GitHubFeedEntry[bindings.Count];
         Parallel.For(0, bindings.Count, new ParallelOptions { MaxDegreeOfParallelism = 4 },
-            index => entries[index] = Resolve(bindings[index]));
-        lock (_entryLock)
+            index => entries[index] = Resolve(bindings[index], forceRefresh));
+        // A failed scan is not cached: the next listing retries instead of replaying the failure.
+        if (!entries.Any(entry => entry.Error is not null))
         {
-            _entries = entries;
-            _entriesAt = DateTimeOffset.UtcNow;
+            lock (_entryLock)
+            {
+                _entries = entries;
+                _entriesAt = DateTimeOffset.UtcNow;
+            }
         }
         return entries;
     }
 
-    internal GitHubFeedEntry Resolve(GitHubBinding binding)
+    internal GitHubFeedEntry Resolve(GitHubBinding binding, bool forceRefresh = false)
     {
         try
         {
-            return GitHubFeed.Resolve(binding, GitHubClient.GetReleases(binding.Repository));
+            return GitHubFeed.Resolve(binding, GitHubClient.GetReleases(binding.Repository, forceRefresh));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Logger.Warn($"Could not read the GitHub releases of {binding.Repository}: {ex.Message}");
-            return new GitHubFeedEntry(binding, null, "", null, ex.Message);
+            return new GitHubFeedEntry(binding, null, "", null, ex.Message, ex);
         }
     }
 
     /// <summary>
     /// Resolves a binding to one specific version (or its newest), fetching the release list again
-    /// so an install never runs from a stale cache.
+    /// so an install never runs from a stale cache. Failures are thrown with their original
+    /// message (token rejected, rate limit with reset time, repository not found, network).
     /// </summary>
-    internal GitHubFeedEntry? ResolveForInstall(GitHubBinding binding, string? version)
+    internal GitHubFeedEntry ResolveForInstall(GitHubBinding binding, string? version)
     {
         try
         {
@@ -220,11 +234,15 @@ public sealed class GitHubReleases : PackageManager
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Logger.Warn($"Could not read the GitHub releases of {binding.Repository}: {ex.Message}");
-            return null;
+            throw;
         }
     }
 
-    /// <summary>The installed app a binding belongs to, and the version to show for it.</summary>
+    /// <summary>
+    /// The installed app a binding belongs to, and the version to show for it. An uninstall key
+    /// only matches within its own scope (per-user or per-machine), so a HKCU entry is never
+    /// confused with a HKLM entry of the same name.
+    /// </summary>
     internal (ArpEntry Entry, string InstalledVersion)? FindInstalled(GitHubBinding binding, IReadOnlyList<ArpEntry>? entries = null)
     {
         entries ??= ArpEntries.Read();
@@ -232,16 +250,24 @@ public sealed class GitHubReleases : PackageManager
         if (!string.IsNullOrWhiteSpace(binding.UninstallKey))
         {
             entry = entries
-                .Where(candidate => string.Equals(candidate.Key, binding.UninstallKey, StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(candidate => binding.UninstallPerMachine is null || candidate.PerMachine == binding.UninstallPerMachine)
+                .Where(candidate => string.Equals(candidate.Key, binding.UninstallKey, StringComparison.OrdinalIgnoreCase)
+                    && (binding.UninstallPerMachine is null || candidate.PerMachine == binding.UninstallPerMachine))
+                .OrderByDescending(candidate => binding.UninstallPerMachine is null && candidate.PerMachine)
                 .FirstOrDefault();
+            if (entry is not null)
+                return (entry, InstallReceipts.InstalledVersion(binding.PackageId, entry));
+            // The app may have re-registered under a different key after an update: fall back to
+            // the name/publisher matcher, but never across scopes.
+            ArpEntry? renamed = InstalledMatcher.Find(ProbeItem(binding), entries);
+            if (renamed is null || (binding.UninstallPerMachine is not null && renamed.PerMachine != binding.UninstallPerMachine))
+                return null;
+            return (renamed, InstallReceipts.InstalledVersion(binding.PackageId, renamed));
         }
-        if (entry is null)
-            entry = InstalledMatcher.Find(ProbeItem(binding), entries);
+        entry = InstalledMatcher.Find(ProbeItem(binding), entries);
         return entry is null ? null : (entry, InstallReceipts.InstalledVersion(binding.PackageId, entry));
     }
 
-    // A feed item that carries only what the installed-app matcher reads (name, publisher).
+    // A feed item that carries only what the installed-app matcher reads (name, publisher, scope).
     private static WinFeedItem ProbeItem(GitHubBinding binding) => new(
         binding.PackageId,
         binding.Name,
@@ -251,7 +277,7 @@ public sealed class GitHubReleases : PackageManager
         0,
         [],
         null,
-        new InstallerDetails(InstallerKind.Exe, Publisher: binding.Publisher, DisplayName: binding.Name));
+        new InstallerDetails(InstallerKind.Exe, Publisher: binding.Publisher, DisplayName: binding.Name, Scope: binding.Scope));
 
     internal WinFeedItem BuildFeedItem(GitHubFeedEntry entry)
     {
@@ -288,11 +314,25 @@ public sealed class GitHubReleases : PackageManager
         SourcesHelper.GetSources().OfType<GitHubSource>().FirstOrDefault(source => source.Binding.PackageId == binding.PackageId)
         ?? new GitHubSource(this, binding);
 
+    // A failed GitHub request must not look like a successful scan with nothing to install: it is
+    // reported to the listing pipeline so the updates list fails (or stays visibly incomplete)
+    // instead of claiming the tracked apps are up to date.
+    private static void ReportRequestFailures(IReadOnlyList<GitHubFeedEntry> entries)
+    {
+        foreach (GitHubFeedEntry entry in entries)
+        {
+            if (entry.Error is { } error)
+                PackageListingScope.ReportIncomplete(error);
+        }
+    }
+
     protected override IReadOnlyList<Package> FindPackages_UnSafe(string query)
     {
         query = query.Trim();
+        IReadOnlyList<GitHubFeedEntry> entries = ListEntries();
+        ReportRequestFailures(entries);
         List<Package> packages = [];
-        foreach (GitHubFeedEntry entry in ListEntries())
+        foreach (GitHubFeedEntry entry in entries)
         {
             if (!entry.Installable)
                 continue;
@@ -308,8 +348,10 @@ public sealed class GitHubReleases : PackageManager
     protected override IReadOnlyList<Package> GetInstalledPackages_UnSafe()
     {
         IReadOnlyList<ArpEntry> arpEntries = ArpEntries.Read();
+        IReadOnlyList<GitHubFeedEntry> entries = ListEntries();
+        ReportRequestFailures(entries);
         List<Package> packages = [];
-        foreach (GitHubFeedEntry entry in ListEntries())
+        foreach (GitHubFeedEntry entry in entries)
         {
             if (FindInstalled(entry.Binding, arpEntries) is not { } installed)
                 continue;
@@ -325,14 +367,16 @@ public sealed class GitHubReleases : PackageManager
     protected override IReadOnlyList<Package> GetAvailableUpdates_UnSafe()
     {
         IReadOnlyList<ArpEntry> arpEntries = ArpEntries.Read();
+        IReadOnlyList<GitHubFeedEntry> entries = ListEntries();
+        ReportRequestFailures(entries);
         List<Package> updates = [];
-        foreach (GitHubFeedEntry entry in ListEntries())
+        foreach (GitHubFeedEntry entry in entries)
         {
             if (!entry.Installable)
                 continue;
             if (FindInstalled(entry.Binding, arpEntries) is not { } installed)
                 continue;
-            if (CompareVersions(entry.Version, installed.InstalledVersion) is > 0)
+            if (GitHubVersion.Compare(entry.Version, installed.InstalledVersion) is > 0)
             {
                 updates.Add(new Package(entry.Binding.Name, entry.Binding.PackageId, installed.InstalledVersion,
                     entry.Version, SourceFor(entry.Binding), this));

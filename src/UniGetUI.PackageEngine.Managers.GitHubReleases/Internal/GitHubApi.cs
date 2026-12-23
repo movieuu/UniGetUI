@@ -135,6 +135,9 @@ public static class GitHubClient
     private static readonly ConcurrentDictionary<string, Cached<IReadOnlyList<GitHubRelease>>> ReleasesCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, Cached<GitHubRepoInfo>> RepoCache = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Test seam: builds the HTTP handler used for GitHub requests instead of the app's proxy-aware one.</summary>
+    internal static Func<HttpMessageHandler>? HandlerFactory { get; set; }
+
     public static void ForgetCached()
     {
         ReleasesCache.Clear();
@@ -217,7 +220,9 @@ public static class GitHubClient
     /// <summary>Returns the response body, or null when GitHub answered 304 Not Modified.</summary>
     private static (byte[]? Body, string? ETag) Get(string url, string? etag)
     {
-        using HttpClient client = new(CoreTools.GenericHttpClientParameters);
+        using HttpClient client = HandlerFactory is { } factory
+            ? new HttpClient(factory(), disposeHandler: true)
+            : new HttpClient(CoreTools.GenericHttpClientParameters);
         client.Timeout = RequestTimeout;
         using HttpRequestMessage request = new(HttpMethod.Get, url);
         request.Headers.UserAgent.ParseAdd(CoreData.UserAgentString);
@@ -228,7 +233,7 @@ public static class GitHubClient
         if (!string.IsNullOrEmpty(etag))
             request.Headers.IfNoneMatch.ParseAdd(etag);
 
-        using HttpResponseMessage response = client.Send(request, HttpCompletionOption.ResponseContentRead);
+        using HttpResponseMessage response = client.SendAsync(request, HttpCompletionOption.ResponseContentRead).GetAwaiter().GetResult();
         if (response.StatusCode == HttpStatusCode.NotModified)
             return (null, etag);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -237,6 +242,8 @@ public static class GitHubClient
             throw new GitHubAuthenticationException("GitHub rejected the access token. Update or remove it on the GitHub Releases page.");
         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests && IsRateLimited(response))
             throw RateLimited(response);
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+            throw new HttpRequestException("GitHub refused access (403 Forbidden). The repository may be private, or the token in use may not be allowed to read it.");
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"GitHub answered {(int)response.StatusCode} {response.ReasonPhrase}.");
 

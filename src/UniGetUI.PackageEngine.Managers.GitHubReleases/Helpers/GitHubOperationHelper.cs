@@ -49,15 +49,13 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
             ? (package.NewVersionString.Length > 0 && package.NewVersionString != package.VersionString ? package.NewVersionString : null)
             : (options.Version.Length > 0 ? options.Version : null);
 
-        GitHubFeedEntry? entry = _manager.ResolveForInstall(binding, version);
-        if (entry is null)
-            throw new InvalidOperationException($"Could not read the GitHub releases of {binding.Repository}.");
+        GitHubFeedEntry entry = _manager.ResolveForInstall(binding, version);
         if (!entry.Installable)
             throw new InvalidOperationException(entry.Problem ?? $"GitHub does not publish a Windows installer for {binding.Repository}.");
 
         WinFeedItem item = _manager.BuildFeedItem(entry);
         log($"Using {entry.Asset!.Name} from {binding.Repository} release {entry.Release!.TagName}.");
-        var verdict = await WinInstallerRunner.InstallAsync(item, binding.AllowUnsigned, log, progress, cancellationToken);
+        var verdict = await WinInstallerRunner.InstallAsync(item, binding.AllowUnsigned, log, progress, cancellationToken, adoptStagedIdentity: true);
         if (verdict == OperationVeredict.Success)
         {
             if (_manager.FindInstalled(binding, ArpEntries.Read()) is { } installed)

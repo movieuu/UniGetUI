@@ -1,11 +1,23 @@
 #if WINDOWS
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using UniGetUI.Core.Tools;
+using UniGetUI.PackageEngine.Enums;
+using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 using UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
+using UniGetUI.PackageEngine.Managers.WinInstallerManager;
 using UniGetUI.PackageEngine.Managers.WinInstallerManager.Internal;
+using UniGetUI.PackageEngine.PackageClasses;
+using UniGetUI.PackageEngine.Serializable;
 
 namespace UniGetUI.PackageEngine.Tests;
 
+[Collection("Installer feeds")]
 public sealed class GitHubReleasesTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), nameof(GitHubReleasesTests), Guid.NewGuid().ToString("N"));
@@ -14,13 +26,22 @@ public sealed class GitHubReleasesTests : IDisposable
     {
         Directory.CreateDirectory(_directory);
         GitHubBindingStore.TestPathOverride = Path.Combine(_directory, "bindings.json");
+        InstallReceipts.TestPathOverride = Path.Combine(_directory, "receipts.json");
         GitHubBindingStore.Reload();
+        GitHubClient.ForgetCached();
     }
 
     public void Dispose()
     {
         GitHubBindingStore.TestPathOverride = null;
+        InstallReceipts.TestPathOverride = null;
         GitHubBindingStore.Reload();
+        GitHubClient.HandlerFactory = null;
+        GitHubClient.ForgetCached();
+        WinInstallerRunner.IsAdministrator = UniGetUI.Core.Tools.CoreTools.IsAdministrator;
+        WinInstallerRunner.RunProcess = WinInstallerRunner.RunProcessAsync;
+        Authenticode.Verify = Authenticode.VerifyFile;
+        ArpEntries.Source = ArpEntries.ReadRegistry;
         try { Directory.Delete(_directory, recursive: true); }
         catch (IOException) { }
     }
@@ -41,6 +62,110 @@ public sealed class GitHubReleasesTests : IDisposable
         Draft = draft,
         Assets = assets.Select(name => new GitHubAsset { Name = name, BrowserDownloadUrl = "https://github.com/owner/repo/releases/download/" + tag + "/" + name, Size = 1000 }).ToArray(),
     };
+
+    private static ArpEntry Entry(string key, string name, string version, bool perMachine = false) =>
+        new(key, perMachine, name, version, "Vendor", null, null, false, false, []);
+
+    private static HttpResponseMessage JsonResponse(IReadOnlyList<GitHubRelease> releases, string? etag = null)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(releases.ToArray(), GitHubJsonContext.Default.GitHubReleaseArray), Encoding.UTF8, "application/json"),
+        };
+        if (etag is not null)
+            response.Headers.ETag = new EntityTagHeaderValue(etag);
+        return response;
+    }
+
+    private static HttpResponseMessage StatusResponse(HttpStatusCode status, string? etag = null)
+    {
+        var response = new HttpResponseMessage(status);
+        if (etag is not null)
+            response.Headers.ETag = new EntityTagHeaderValue(etag);
+        return response;
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        public Func<HttpRequestMessage, HttpResponseMessage> Respond { get; set; } = respond;
+
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            try
+            {
+                return Task.FromResult(Respond(request));
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException<HttpResponseMessage>(ex);
+            }
+        }
+    }
+
+    private sealed class StaticFileServer : IDisposable
+    {
+        private readonly HttpListener _listener = new();
+        private readonly byte[] _body;
+
+        public StaticFileServer(byte[] body)
+        {
+            _body = body;
+            for (int attempt = 1; ; attempt++)
+            {
+                int port;
+                using (TcpListener probe = new(IPAddress.Loopback, 0))
+                {
+                    probe.Start();
+                    port = ((IPEndPoint)probe.LocalEndpoint).Port;
+                }
+                Url = $"http://127.0.0.1:{port}/Tool-Setup-2.0.0.exe";
+                try
+                {
+                    _listener.Prefixes.Clear();
+                    _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+                    _listener.Start();
+                    break;
+                }
+                catch (HttpListenerException) when (attempt < 5)
+                {
+                }
+            }
+            _ = Task.Run(ServeAsync);
+        }
+
+        public string Url { get; }
+
+        private async Task ServeAsync()
+        {
+            while (_listener.IsListening)
+            {
+                HttpListenerContext context;
+                try { context = await _listener.GetContextAsync(); }
+                catch (Exception) { return; }
+                try
+                {
+                    context.Response.ContentLength64 = _body.Length;
+                    await context.Response.OutputStream.WriteAsync(_body);
+                }
+                catch (Exception) { }
+                finally
+                {
+                    context.Response.Close();
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            try { _listener.Stop(); } catch (ObjectDisposedException) { }
+            _listener.Close();
+        }
+    }
+
+    // ── Asset matching ────────────────────────────────────────────────────────
 
     [Fact]
     public void PicksTheWindowsInstallerForThisArchitecture()
@@ -75,11 +200,11 @@ public sealed class GitHubReleasesTests : IDisposable
     }
 
     [Fact]
-    public void PrefersMsiOverExeOverZip()
+    public void PrefersMsiOverExeAndNeverSelectsPortableArchives()
     {
         Assert.Equal("Tool.msi", AssetMatcher.ForPlatform([Asset("Tool.zip"), Asset("Tool.exe"), Asset("Tool.msi")], "x86_64")!.Name);
         Assert.Equal("Tool.exe", AssetMatcher.ForPlatform([Asset("Tool.zip"), Asset("Tool.exe")], "x86_64")!.Name);
-        Assert.Equal("Tool.zip", AssetMatcher.ForPlatform([Asset("Tool.zip")], "x86_64")!.Name);
+        Assert.Null(AssetMatcher.ForPlatform([Asset("Tool.zip")], "x86_64"));
     }
 
     [Fact]
@@ -96,6 +221,56 @@ public sealed class GitHubReleasesTests : IDisposable
         ReleaseAsset[] assets = [Asset("Tool-1.0-x64.exe"), Asset("Tool-1.0-portable.exe")];
         GitHubBinding binding = Binding(b => { b.AssetPattern = "portable\\.exe$"; b.AssetPatternMode = "regex"; });
         Assert.Equal("Tool-1.0-portable.exe", AssetMatcher.Select(assets, binding)!.Name);
+    }
+
+    [Fact]
+    public void StableRuleKeepsTheChosenVariantWhenTheVersionNumberChanges()
+    {
+        string pattern = AssetMatcher.BuildStablePattern("PowerToysSetup-0.103.3551.0-x64.exe");
+        Assert.Equal(@"^PowerToysSetup-\d+(?:\.\d+)*-x64\.exe$", pattern);
+        Assert.Equal(@"^npp\.\d+(?:\.\d+)*\.Installer\.x64\.msi$", AssetMatcher.BuildStablePattern("npp.8.9.9.1.Installer.x64.msi"));
+
+        GitHubBinding binding = Binding(b => { b.AssetPattern = pattern; b.AssetPatternMode = "regex"; });
+        ReleaseAsset[] nextRelease =
+        [
+            Asset("PowerToysSetup-0.104.0.0-arm64.exe"),
+            Asset("PowerToysSetup-0.104.0.0-x64.msi"),
+            Asset("PowerToysSetup-0.104.0.0-x64.exe"),
+        ];
+        Assert.Equal("PowerToysSetup-0.104.0.0-x64.exe", AssetMatcher.Select(nextRelease, binding)!.Name);
+    }
+
+    [Fact]
+    public void AnExplicitAssetRuleThatMatchesNothingFailsClosedInsteadOfFallingBack()
+    {
+        ReleaseAsset[] assets = [Asset("Tool-2.0.0.msi"), Asset("Tool-2.0.0-x64.exe")];
+        GitHubBinding binding = Binding(b => { b.AssetPattern = "Tool-1.0.0-portable.exe"; b.AssetPatternMode = "exact"; });
+        Assert.Null(AssetMatcher.Select(assets, binding));
+
+        GitHubBinding missingExtension = Binding(b => b.AssetExtension = ".msi");
+        Assert.Null(AssetMatcher.Select([Asset("Tool-2.0.0-x64.exe")], missingExtension));
+
+        GitHubFeedEntry entry = GitHubFeed.Resolve(binding, [Release("v2.0.0", assets: ["Tool-2.0.0.msi", "Tool-2.0.0-x64.exe"])]);
+        Assert.False(entry.Installable);
+        Assert.Contains("Tool-1.0.0-portable.exe", entry.Problem);
+    }
+
+    [Fact]
+    public void ALinuxExecutableIsNeverAValidWindowsOverrideOrCandidate()
+    {
+        ReleaseAsset[] assets = [Asset("Tool-linux-x64.exe"), Asset("Tool-windows-x64.exe"), Asset("Tool-arm64.exe"), Asset("Tool-x64.msi")];
+        Assert.Equal(["Tool-windows-x64.exe", "Tool-x64.msi"],
+            AssetMatcher.WindowsInstallers(assets, "x86_64").Select(asset => asset.Name).ToArray());
+
+        GitHubBinding stableRule = Binding(b =>
+        {
+            b.AssetPattern = AssetMatcher.BuildStablePattern("Tool-linux-x64.exe");
+            b.AssetPatternMode = "regex";
+        });
+        Assert.Null(AssetMatcher.Select(assets, stableRule));
+
+        GitHubBinding exact = Binding(b => { b.AssetPattern = "Tool-linux-x64.exe"; b.AssetPatternMode = "exact"; });
+        Assert.Null(AssetMatcher.Select(assets, exact));
     }
 
     [Fact]
@@ -122,12 +297,15 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.False(AssetMatcher.IsSupportedInstaller("Tool-portable.zip"));
     }
 
+    // ── Versions ──────────────────────────────────────────────────────────────
+
     [Theory]
     [InlineData("v1.2.3", "1.2.3")]
     [InlineData("1.2.3", "1.2.3")]
     [InlineData("app-v2.0.1", "2.0.1")]
     [InlineData("release-2024.1", "2024.1")]
-    [InlineData("v1.2.3-beta.1", "1.2.3")]
+    [InlineData("v1.2.3-beta.1", "1.2.3-beta.1")]
+    [InlineData("v1.2.0-rc.2", "1.2.0-rc.2")]
     [InlineData("nightly", "nightly")]
     public void NormalizesReleaseTags(string tag, string expected) =>
         Assert.Equal(expected, GitHubVersion.FromTag(tag));
@@ -139,6 +317,122 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.True(GitHubVersion.Compare("1.10.0", "1.9.9") > 0);
         Assert.True(GitHubVersion.Compare("1.2.2", "1.2.3") < 0);
     }
+
+    [Fact]
+    public void OrdersPreReleasesAfterTheirPreviousBetaAndBeforeTheStableRelease()
+    {
+        Assert.True(GitHubVersion.Compare("1.2.0-beta.1", "1.2.0-beta.2") < 0);
+        Assert.True(GitHubVersion.Compare("1.2.0-beta.2", "1.2.0-rc.1") < 0);
+        Assert.True(GitHubVersion.Compare("1.2.0-beta.1", "1.2.0") < 0);
+        Assert.True(GitHubVersion.Compare("1.2.0", "1.2.0-beta.1") > 0);
+        Assert.True(GitHubVersion.Compare("1.2.0-beta.2", "1.2.0-beta.10") < 0);
+    }
+
+    [Fact]
+    public void DetectsUpdatesBetweenPreReleaseBetas()
+    {
+        GitHubRelease[] preReleases =
+        [
+            Release("v1.2.0-beta.2", prerelease: true, assets: ["Tool-x64.exe"]),
+            Release("v1.2.0-beta.1", prerelease: true, assets: ["Tool-x64.exe"]),
+        ];
+        GitHubFeedEntry preRelease = GitHubFeed.Resolve(Binding(b => b.Channel = "pre-release"), preReleases);
+        Assert.Equal("1.2.0-beta.2", preRelease.Version);
+        Assert.True(preRelease.Installable);
+        Assert.True(GitHubVersion.Compare(preRelease.Version, "1.2.0-beta.1") > 0);
+
+        // The stable channel waits for the stable release and never offers a beta.
+        GitHubFeedEntry stableWaiting = GitHubFeed.Resolve(Binding(), preReleases);
+        Assert.False(stableWaiting.Installable);
+        Assert.Null(stableWaiting.Release);
+
+        // Once the stable release is published it is newer than the betas, so both channels
+        // pick it (the pre-release channel includes stable releases too).
+        GitHubRelease[] withStable = [Release("v1.2.0", assets: ["Tool-x64.exe"]), .. preReleases];
+        GitHubFeedEntry stable = GitHubFeed.Resolve(Binding(), withStable);
+        Assert.Equal("1.2.0", stable.Version);
+        Assert.Equal("v1.2.0", stable.Release!.TagName);
+        GitHubFeedEntry latest = GitHubFeed.Resolve(Binding(b => b.Channel = "pre-release"), withStable);
+        Assert.Equal("1.2.0", latest.Version);
+        Assert.Equal("v1.2.0", latest.Release!.TagName);
+    }
+
+    [Fact]
+    public void StableChannelNeverSelectsAPreReleaseEvenWhenThatVersionIsRequested()
+    {
+        GitHubRelease[] releases =
+        [
+            Release("v1.2.0-beta.1", prerelease: true, assets: ["Tool-x64.exe"]),
+            Release("v1.2.0", assets: ["Tool-x64.exe"]),
+        ];
+        GitHubFeedEntry stable = GitHubFeed.Resolve(Binding(), releases, "1.2.0");
+        Assert.Equal("v1.2.0", stable.Release!.TagName);
+        Assert.True(stable.Installable);
+
+        GitHubFeedEntry onlyBeta = GitHubFeed.Resolve(Binding(), [Release("v1.2.0-beta.1", prerelease: true, assets: ["Tool-x64.exe"])], "1.2.0");
+        Assert.False(onlyBeta.Installable);
+        Assert.Null(onlyBeta.Release);
+    }
+
+    [Fact]
+    public void PicksTheHighestVersionInsteadOfTheFirstReleaseInTheArray()
+    {
+        var older = Release("v2.0.0", assets: ["Tool-x64.exe"]);
+        older.PublishedAt = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var hotfix = Release("v1.4.6", assets: ["Tool-x64.exe"]);
+        hotfix.PublishedAt = new DateTimeOffset(2025, 6, 1, 0, 0, 0, TimeSpan.Zero);
+
+        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), [hotfix, older]);
+        Assert.Equal("v2.0.0", entry.Release!.TagName);
+        Assert.Equal("2.0.0", entry.Version);
+    }
+
+    [Fact]
+    public void ResolvesASpecificallyRequestedVersionOrTag()
+    {
+        GitHubRelease[] releases = [Release("v2.0.0", assets: ["Tool-x64.exe"]), Release("v1.2.0", assets: ["Tool-x64.exe"])];
+        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases, "1.2.0");
+        Assert.Equal("1.2.0", entry.Version);
+        Assert.Equal("v1.2.0", entry.Release!.TagName);
+        Assert.Equal("v2.0.0", GitHubFeed.Resolve(Binding(), releases, "v2.0.0").Release!.TagName);
+
+        GitHubRelease[] preReleases =
+        [
+            Release("v1.2.0-beta.2", prerelease: true, assets: ["Tool-x64.exe"]),
+            Release("v1.2.0-beta.1", prerelease: true, assets: ["Tool-x64.exe"]),
+        ];
+        Assert.Equal("v1.2.0-beta.1", GitHubFeed.Resolve(Binding(b => b.Channel = "pre-release"), preReleases, "1.2.0-beta.1").Release!.TagName);
+    }
+
+    [Fact]
+    public void ReportsAProblemWhenNoAssetMatches()
+    {
+        GitHubRelease[] releases = [Release("v1.2.0", assets: ["Tool-arm64.exe"])];
+        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases);
+        Assert.False(entry.Installable);
+        Assert.NotNull(entry.Problem);
+        Assert.Null(entry.Error);
+    }
+
+    [Fact]
+    public void RejectsPortableArchivesAsInstallers()
+    {
+        GitHubRelease[] releases = [Release("v1.2.0", assets: ["Tool-portable.zip"])];
+        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases);
+        Assert.False(entry.Installable);
+        Assert.Contains(".zip", entry.Problem);
+    }
+
+    [Fact]
+    public void ReportsWhenNoReleaseMatchesTheChannel()
+    {
+        GitHubRelease[] releases = [Release("v2.0.0", prerelease: true, assets: ["Tool-x64.exe"])];
+        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases);
+        Assert.False(entry.Installable);
+        Assert.NotNull(entry.Problem);
+    }
+
+    // ── Repository parsing and storage ────────────────────────────────────────
 
     [Theory]
     [InlineData("owner/repo", "owner/repo")]
@@ -186,55 +480,165 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Empty(GitHubBindingStore.Load());
     }
 
+    // ── HTTP cache and failure reporting ──────────────────────────────────────
+
     [Fact]
-    public void FollowsTheStableChannelByDefaultAndSkipsDrafts()
+    public void RefreshPackageIndexesKeepsTheResponseCacheAndETagRevalidation()
     {
-        GitHubRelease[] releases = [Release("v2.0.0", prerelease: true, assets: ["Tool-x64.exe"]), Release("v1.5.0", draft: true, assets: ["Tool-x64.exe"]), Release("v1.2.0", assets: ["Tool-x64.exe"])];
+        var handler = new StubHandler(request =>
+        {
+            string? ifNoneMatch = request.Headers.IfNoneMatch.FirstOrDefault()?.Tag;
+            if (ifNoneMatch == "\"etag-1\"")
+                return StatusResponse(HttpStatusCode.NotModified, "\"etag-1\"");
+            return JsonResponse([Release("v1.2.0", assets: ["Tool-x64.exe"])], "\"etag-1\"");
+        });
+        GitHubClient.HandlerFactory = () => handler;
+        GitHubReleases manager = new();
+        manager.Initialize();
 
-        GitHubFeedEntry stable = GitHubFeed.Resolve(Binding(), releases);
-        Assert.Equal("1.2.0", stable.Version);
-        Assert.True(stable.Installable);
-        Assert.Equal("Tool-x64.exe", stable.Asset!.Name);
+        IReadOnlyList<GitHubRelease> first = GitHubClient.GetReleases("owner/repo");
+        Assert.Equal("1.2.0", GitHubFeed.VersionOf(first[0]));
+        Assert.Single(handler.Requests);
 
-        GitHubFeedEntry pre = GitHubFeed.Resolve(Binding(b => b.Channel = "pre-release"), releases);
-        Assert.Equal("2.0.0", pre.Version);
+        // Refreshing the package indexes drops parsed entries, not the HTTP cache.
+        manager.RefreshPackageIndexes();
+        Assert.Single(GitHubClient.GetReleases("owner/repo"));
+        Assert.Single(handler.Requests);
+
+        // The next forced check revalidates with If-None-Match and accepts a 304 answer.
+        IReadOnlyList<GitHubRelease> revalidated = GitHubClient.GetReleases("owner/repo", forceRefresh: true);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("\"etag-1\"", Assert.Single(handler.Requests[1].Headers.IfNoneMatch).Tag);
+        Assert.Equal("1.2.0", GitHubFeed.VersionOf(revalidated[0]));
+
+        // When the network fails, the last successful answer is still used.
+        handler.Respond = _ => throw new HttpRequestException("The network is unreachable.");
+        IReadOnlyList<GitHubRelease> offline = GitHubClient.GetReleases("owner/repo", forceRefresh: true);
+        Assert.Equal("1.2.0", GitHubFeed.VersionOf(offline[0]));
+    }
+
+    [Theory]
+    [InlineData("rate-limit")]
+    [InlineData("unauthorized")]
+    [InlineData("network")]
+    public void AFailedGitHubRequestMakesTheUpdatesListingFailInsteadOfReportingNoUpdates(string failure)
+    {
+        GitHubBinding binding = Binding(b =>
+        {
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{TOOL}", "Tool", "1.0")];
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => failure switch
+        {
+            "rate-limit" => RateLimited(),
+            "unauthorized" => StatusResponse(HttpStatusCode.Unauthorized),
+            _ => throw new HttpRequestException("The network is unreachable."),
+        });
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        IReadOnlyList<IPackage> updates = manager.GetAvailableUpdates(out bool failed);
+        Assert.True(failed);
+        Assert.Empty(updates);
+
+        using (PackageListingScope.EnterListingOnly())
+        {
+            IReadOnlyList<IPackage> listingOnlyUpdates = manager.GetAvailableUpdates(out bool listingOnlyFailed);
+            Assert.True(listingOnlyFailed);
+            Assert.Empty(listingOnlyUpdates);
+        }
+
+        // The installed app stays visible from the local Apps and Features data, but the
+        // listing is still marked as incomplete rather than successful.
+        IReadOnlyList<IPackage> installed = manager.GetInstalledPackages(out bool installedFailed);
+        Assert.True(installedFailed);
+        Assert.Equal(binding.PackageId, Assert.Single(installed).Id);
     }
 
     [Fact]
-    public void ResolvesASpecificallyRequestedVersion()
+    public void ABusinessProblemIsNotReportedAsAFailedRequest()
     {
-        GitHubRelease[] releases = [Release("v2.0.0", assets: ["Tool-x64.exe"]), Release("v1.2.0", assets: ["Tool-x64.exe"])];
-        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases, "1.2.0");
-        Assert.Equal("1.2.0", entry.Version);
-        Assert.Equal("v1.2.0", entry.Release!.TagName);
-    }
+        GitHubBinding binding = Binding(b =>
+        {
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{TOOL}", "Tool", "1.0")];
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([Release("v2.0.0", assets: ["Tool-portable.zip"])]));
+        GitHubReleases manager = new();
+        manager.Initialize();
 
-    [Fact]
-    public void ReportsAProblemWhenNoAssetMatches()
-    {
-        GitHubRelease[] releases = [Release("v1.2.0", assets: ["Tool-arm64.exe"])];
-        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases);
+        IReadOnlyList<IPackage> updates = manager.GetAvailableUpdates(out bool failed);
+        Assert.False(failed);
+        Assert.Empty(updates);
+
+        GitHubFeedEntry entry = manager.Resolve(binding);
         Assert.False(entry.Installable);
-        Assert.NotNull(entry.Problem);
-    }
-
-    [Fact]
-    public void RejectsPortableArchivesAsInstallers()
-    {
-        GitHubRelease[] releases = [Release("v1.2.0", assets: ["Tool-portable.zip"])];
-        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases);
-        Assert.False(entry.Installable);
+        Assert.Null(entry.Error);
         Assert.Contains(".zip", entry.Problem);
     }
 
     [Fact]
-    public void ReportsWhenNoReleaseMatchesTheChannel()
+    public void AWorkingRequestStillReportsAvailableUpdates()
     {
-        GitHubRelease[] releases = [Release("v2.0.0", prerelease: true, assets: ["Tool-x64.exe"])];
-        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), releases);
-        Assert.False(entry.Installable);
-        Assert.NotNull(entry.Problem);
+        GitHubBinding binding = Binding(b =>
+        {
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{TOOL}", "Tool", "1.0")];
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([Release("v2.0.0", assets: ["Tool-x64.exe"])]));
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        IReadOnlyList<IPackage> updates = manager.GetAvailableUpdates(out bool failed);
+        Assert.False(failed);
+        IPackage update = Assert.Single(updates);
+        Assert.Equal("1.0", update.VersionString);
+        Assert.Equal("2.0.0", update.NewVersionString);
     }
+
+    private static HttpResponseMessage RateLimited()
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.Forbidden);
+        response.Headers.TryAddWithoutValidation("x-ratelimit-remaining", "0");
+        response.Headers.TryAddWithoutValidation("x-ratelimit-reset", "1893456000");
+        return response;
+    }
+
+    // ── Installed-app matching ────────────────────────────────────────────────
+
+    [Fact]
+    public void AnUninstallKeyOnlyMatchesItsOwnScope()
+    {
+        GitHubBinding binding = Binding(b =>
+        {
+            b.UninstallKey = "{SAME}";
+            b.UninstallPerMachine = false;
+        });
+        ArpEntry perMachine = Entry("{SAME}", "Tool", "2.0", perMachine: true);
+        ArpEntry perUser = Entry("{SAME}", "Tool", "1.0", perMachine: false);
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        var found = manager.FindInstalled(binding, [perMachine, perUser]);
+        Assert.NotNull(found);
+        Assert.False(found!.Value.Entry.PerMachine);
+        Assert.Equal("1.0", found.Value.InstalledVersion);
+
+        binding.UninstallPerMachine = true;
+        Assert.True(manager.FindInstalled(binding, [perMachine, perUser])!.Value.Entry.PerMachine);
+        Assert.Null(manager.FindInstalled(binding, [perUser]));
+    }
+
+    // ── Install pipeline ──────────────────────────────────────────────────────
 
     [Fact]
     public void ReadsInstallerTechnologyAndSilentSwitchesFromADownloadedFile()
@@ -272,6 +676,160 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Equal(InstallerKind.Exe, adopted.Details.Kind);
         Assert.Equal("/S", adopted.Details.InstallArguments);
         Assert.Equal("/S", adopted.Details.UninstallArguments);
+    }
+
+    private static byte[] InnoInstaller() =>
+        [.. File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe")),
+            .. Encoding.ASCII.GetBytes("Inno Setup Setup Data (6.3.0)")];
+
+    [Fact]
+    public async Task OriginalRemoteFeedItemsKeepTheirDeclaredInstallerAndSwitches()
+    {
+        byte[] installer = InnoInstaller();
+        string sha = Convert.ToHexStringLower(SHA256.HashData(installer));
+        using var server = new StaticFileServer(installer);
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Example Corp");
+
+        WinFeedItem item = new("tool", "Tool", "1.0", new Uri(server.Url), sha, installer.Length, [], null,
+            new InstallerDetails(InstallerKind.Nsis, InstallArguments: "/CUSTOM", UninstallArguments: "/U"));
+
+        var verdict = await WinInstallerRunner.InstallAsync(item, false, _ => { }, _ => { }, CancellationToken.None);
+        Assert.Equal(OperationVeredict.Success, verdict);
+        InstallerProcess process = Assert.Single(started);
+        Assert.Equal("/CUSTOM", process.Arguments);
+        Assert.EndsWith("Tool-Setup-2.0.0.exe", process.FileName);
+    }
+
+    [Fact]
+    public async Task GitHubRemoteItemsAdoptTheDownloadedInstallerIdentity()
+    {
+        byte[] installer = InnoInstaller();
+        string sha = Convert.ToHexStringLower(SHA256.HashData(installer));
+        using var server = new StaticFileServer(installer);
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Example Corp");
+
+        WinFeedItem item = new("tool", "Tool", "1.0", new Uri(server.Url), sha, installer.Length, [], null,
+            new InstallerDetails(InstallerKind.Exe));
+
+        var verdict = await WinInstallerRunner.InstallAsync(item, false, _ => { }, _ => { }, CancellationToken.None, adoptStagedIdentity: true);
+        Assert.Equal(OperationVeredict.Success, verdict);
+        InstallerProcess process = Assert.Single(started);
+        Assert.Equal(InstallerKinds.InstallArguments(InstallerKind.Inno), process.Arguments);
+        Assert.EndsWith("Tool-Setup-2.0.0.exe", process.FileName);
+    }
+
+    [Fact]
+    public async Task TheGitHubInstallPipelineDownloadsVerifiesAdoptsIdentityAndRecordsTheReceipt()
+    {
+        byte[] installer = InnoInstaller();
+        string sha = Convert.ToHexStringLower(SHA256.HashData(installer));
+        using var server = new StaticFileServer(installer);
+        GitHubRelease release = new()
+        {
+            TagName = "v2.0.0",
+            Assets =
+            [
+                new GitHubAsset
+                {
+                    Name = "Tool-Setup-2.0.0.exe",
+                    BrowserDownloadUrl = server.Url,
+                    Size = installer.Length,
+                    Digest = "sha256:" + sha,
+                },
+            ],
+        };
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntry installedEntry = Entry("{TOOL}", "Tool", "2.0");
+        ArpEntries.Source = () => [installedEntry];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Example Corp");
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+        List<string> log = [];
+
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        InstallerProcess process = Assert.Single(started);
+        Assert.Equal(InstallerKinds.InstallArguments(InstallerKind.Inno), process.Arguments);
+        Assert.EndsWith("Tool-Setup-2.0.0.exe", process.FileName);
+        Assert.Contains(log, line => line.Contains("Using Tool-Setup-2.0.0.exe"));
+        Assert.Equal("2.0.0", InstallReceipts.InstalledVersion(binding.PackageId, installedEntry));
+    }
+
+    [Fact]
+    public async Task TheGitHubInstallPipelineRefusesADownloadWhoseHashDiffers()
+    {
+        byte[] installer = InnoInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubRelease release = new()
+        {
+            TagName = "v2.0.0",
+            Assets =
+            [
+                new GitHubAsset
+                {
+                    Name = "Tool-Setup-2.0.0.exe",
+                    BrowserDownloadUrl = server.Url,
+                    Size = installer.Length,
+                    Digest = "sha256:" + new string('0', 64),
+                },
+            ],
+        };
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+        GitHubBinding binding = Binding(b => { b.Repository = "owner/repo"; b.Name = "Tool"; b.Scope = "user"; });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Example Corp");
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => helper.TryPerformAsync(package, new InstallOptions(),
+            OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
+
+        Assert.Empty(started);
+        Assert.Equal("2.0", InstallReceipts.InstalledVersion(binding.PackageId, Entry("{TOOL}", "Tool", "2.0")));
     }
 }
 #endif

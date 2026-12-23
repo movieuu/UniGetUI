@@ -2,33 +2,72 @@ using UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 
 namespace UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
 
-/// <summary>The outcome of following one binding: the chosen release, its version and its asset.</summary>
-public sealed record GitHubFeedEntry(GitHubBinding Binding, GitHubRelease? Release, string Version, ReleaseAsset? Asset, string? Problem)
+/// <summary>
+/// The outcome of following one binding: the chosen release, its version and its asset. A
+/// problem describes a reachable repository that has nothing to install (channel, asset, archive);
+/// an error records that the repository could not be read at all (network, 401, 404, rate limit).
+/// </summary>
+public sealed record GitHubFeedEntry(
+    GitHubBinding Binding,
+    GitHubRelease? Release,
+    string Version,
+    ReleaseAsset? Asset,
+    string? Problem,
+    Exception? Error = null)
 {
     public bool Installable => Release is not null && Asset is not null && Problem is null;
 }
 
 internal static class GitHubFeed
 {
-    /// <summary>Picks the release a binding follows: the newest one allowed by its channel, or a specific version.</summary>
+    /// <summary>
+    /// Picks the release a binding follows: the highest version allowed by its channel (or the
+    /// requested version / tag). The order GitHub returns releases in is ignored: it follows the
+    /// creation date, so a hotfix on an older branch can appear before a newer major release.
+    /// </summary>
     public static GitHubRelease? PickRelease(GitHubBinding binding, IReadOnlyList<GitHubRelease> releases, string? requestedVersion = null)
     {
         bool allowPreReleases = string.Equals(binding.Channel, "pre-release", StringComparison.OrdinalIgnoreCase);
-        foreach (GitHubRelease release in releases)
+        GitHubRelease[] candidates = releases
+            .Where(release => !release.Draft && (allowPreReleases || !release.Prerelease))
+            .ToArray();
+        if (candidates.Length == 0)
+            return null;
+
+        if (requestedVersion is not null)
         {
-            if (release.Draft)
-                continue;
-            if (requestedVersion is not null)
+            string requested = requestedVersion.Trim();
+            GitHubRelease? byTag = candidates.FirstOrDefault(release =>
+                string.Equals(release.TagName, requested, StringComparison.OrdinalIgnoreCase));
+            if (byTag is not null)
+                return byTag;
+            return candidates.FirstOrDefault(release =>
+                string.Equals(VersionOf(release), requested, StringComparison.OrdinalIgnoreCase)
+                || GitHubVersion.Compare(VersionOf(release), requested) == 0);
+        }
+
+        GitHubRelease? best = null;
+        foreach (GitHubRelease release in candidates)
+        {
+            if (best is null)
             {
-                if (GitHubVersion.Compare(GitHubVersion.FromTag(release.TagName), requestedVersion) == 0)
-                    return release;
+                best = release;
                 continue;
             }
-            if (!allowPreReleases && release.Prerelease)
-                continue;
-            return release;
+            int? order = GitHubVersion.Compare(VersionOf(release), VersionOf(best));
+            if (order is > 0)
+                best = release;
+            else if (order == 0)
+            {
+                // Same version: prefer the stable release, then the most recently published one.
+                if (best.Prerelease && !release.Prerelease)
+                    best = release;
+                else if (release.Prerelease == best.Prerelease
+                    && (release.PublishedAt ?? DateTimeOffset.MinValue) > (best.PublishedAt ?? DateTimeOffset.MinValue))
+                    best = release;
+            }
         }
-        return null;
+        return best;
     }
 
     public static string VersionOf(GitHubRelease release)
@@ -64,9 +103,15 @@ internal static class GitHubFeed
         ReleaseAsset? asset = AssetMatcher.Select(assets, binding);
         if (asset is null)
         {
-            string problem = string.IsNullOrWhiteSpace(binding.AssetPattern)
-                ? "No asset matches this computer. Pick one in the binding."
-                : $"No asset matches the pattern \"{binding.AssetPattern}\". Pick another one in the binding.";
+            string problem;
+            if (!string.IsNullOrWhiteSpace(binding.AssetPattern))
+                problem = $"No asset matches the pattern \"{binding.AssetPattern}\". Pick another one in the binding.";
+            else if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
+                problem = $"No asset with the extension {binding.AssetExtension} matches this computer. Pick another one in the binding.";
+            else if (assets.Any(candidate => candidate.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
+                problem = "This release only publishes portable .zip archives; UniGetUI can only install .exe or .msi packages.";
+            else
+                problem = "No asset matches this computer. Pick one in the binding.";
             return new GitHubFeedEntry(binding, release, version, null, problem);
         }
         if (!AssetMatcher.IsSupportedInstaller(asset.Name))

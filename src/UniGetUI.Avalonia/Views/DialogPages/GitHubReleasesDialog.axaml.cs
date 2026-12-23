@@ -22,8 +22,17 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private GitHubBindingPreview? _preview;
     private IReadOnlyList<ReleaseAsset> _previewAssets = [];
     private string? _assetOverride;
+    private string _assetOverrideMode = "exact";
+    private bool _fromSuggestion;
+    private string? _suggestedRepository;
+    private int _checkSequence;
+    private string? _previewSignature;
+    private bool _bindingsChanged;
     private bool _updating;
     private bool _loadedOnce;
+
+    /// <summary>Whether a binding was added, edited or removed while the dialog was open.</summary>
+    public bool BindingsChanged => _bindingsChanged;
 
     public GitHubReleasesDialog()
     {
@@ -90,6 +99,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         RepoBox.TextChanged += (_, _) => OnRepositoryEdited();
         CheckButton.Click += async (_, _) => await CheckAsync();
         AssetCombo.SelectionChanged += (_, _) => OnAssetChanged();
+        PreReleaseCheck.IsCheckedChanged += (_, _) => OnOptionChanged();
+        UnsignedCheck.IsCheckedChanged += (_, _) => OnOptionChanged();
         SaveBindingButton.Click += async (_, _) => await SaveAsync();
         ResetFormButton.Click += (_, _) => ResetForm();
         CloseButton.Click += (_, _) => Close();
@@ -173,7 +184,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         if (status.Problem is { Length: > 0 } problem)
             parts.Add(problem);
         if (binding.AssetPattern is { Length: > 0 } pattern)
-            parts.Add(T("Asset: {0}", pattern));
+            parts.Add(T("Asset rule: {0}", pattern));
         if (binding.Channel == "pre-release")
             parts.Add(T("Includes pre-releases"));
         if (binding.AllowUnsigned)
@@ -196,6 +207,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         remove.Click += async (_, _) =>
         {
             GitHubBindingStore.Remove(binding.PackageId);
+            _bindingsChanged = true;
             Manager?.NotifyBindingsChanged();
             if (_editing is not null && string.Equals(_editing.PackageId, binding.PackageId, StringComparison.OrdinalIgnoreCase))
                 ResetForm();
@@ -223,6 +235,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             Button bind = new() { Content = T("Bind"), Classes = { "secondary-action" }, MinWidth = 80, VerticalAlignment = VerticalAlignment.Center };
             bind.Click += async (_, _) =>
             {
+                _fromSuggestion = true;
+                _suggestedRepository = captured.Repository;
                 SelectApp(captured.App);
                 RepoBox.Text = "https://github.com/" + captured.Repository;
                 await CheckAsync();
@@ -267,13 +281,24 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             ? _visibleApps[AppCombo.SelectedIndex]
             : null;
 
+    private static bool SameApp(InstalledAppInfo left, InstalledAppInfo right) =>
+        string.Equals(left.Key, right.Key, StringComparison.OrdinalIgnoreCase) && left.PerMachine == right.PerMachine;
+
     private void SelectApp(InstalledAppInfo app)
     {
-        AppFilterBox.Text = "";
+        _updating = true;
+        try
+        {
+            AppFilterBox.Text = "";
+        }
+        finally
+        {
+            _updating = false;
+        }
         FillApps();
         for (int i = 0; i < _visibleApps.Count; i++)
         {
-            if (string.Equals(_visibleApps[i].Key, app.Key, StringComparison.OrdinalIgnoreCase))
+            if (SameApp(_visibleApps[i], app))
             {
                 AppCombo.SelectedIndex = i;
                 return;
@@ -284,25 +309,47 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private void LoadIntoForm(GitHubBinding binding)
     {
         _editing = binding;
+        _fromSuggestion = false;
+        _suggestedRepository = null;
         _assetOverride = binding.AssetPattern;
-        AppFilterBox.Text = "";
+        _assetOverrideMode = string.IsNullOrWhiteSpace(binding.AssetPatternMode) ? "exact" : binding.AssetPatternMode;
+        _updating = true;
+        try
+        {
+            AppFilterBox.Text = "";
+        }
+        finally
+        {
+            _updating = false;
+        }
         FillApps();
         if (binding.UninstallKey is { Length: > 0 } key)
         {
             for (int i = 0; i < _visibleApps.Count; i++)
             {
-                if (string.Equals(_visibleApps[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                InstalledAppInfo app = _visibleApps[i];
+                if (string.Equals(app.Key, key, StringComparison.OrdinalIgnoreCase)
+                    && (binding.UninstallPerMachine is null || app.PerMachine == binding.UninstallPerMachine))
                 {
                     AppCombo.SelectedIndex = i;
                     break;
                 }
             }
         }
-        RepoBox.Text = "https://github.com/" + binding.Repository;
-        PreReleaseCheck.IsChecked = binding.Channel == "pre-release";
-        UnsignedCheck.IsChecked = binding.AllowUnsigned;
-        InstallArgsBox.Text = binding.InstallArguments ?? "";
-        UninstallArgsBox.Text = binding.UninstallArguments ?? "";
+        _updating = true;
+        try
+        {
+            RepoBox.Text = "https://github.com/" + binding.Repository;
+            PreReleaseCheck.IsChecked = binding.Channel == "pre-release";
+            UnsignedCheck.IsChecked = binding.AllowUnsigned;
+            InstallArgsBox.Text = binding.InstallArguments ?? "";
+            UninstallArgsBox.Text = binding.UninstallArguments ?? "";
+        }
+        finally
+        {
+            _updating = false;
+        }
+        InvalidatePreview();
         FormHeading.Text = T("Edit binding");
         SaveBindingButton.Content = T("Save changes");
     }
@@ -310,27 +357,50 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private void ResetForm()
     {
         _editing = null;
+        _fromSuggestion = false;
+        _suggestedRepository = null;
         _preview = null;
+        _previewSignature = null;
         _assetOverride = null;
+        _assetOverrideMode = "exact";
+        _checkSequence++;
         _updating = true;
         try
         {
             AppFilterBox.Text = "";
             RepoBox.Text = "";
+            PreReleaseCheck.IsChecked = false;
+            UnsignedCheck.IsChecked = false;
+            InstallArgsBox.Text = "";
+            UninstallArgsBox.Text = "";
         }
         finally
         {
             _updating = false;
         }
         AppCombo.SelectedIndex = -1;
-        PreReleaseCheck.IsChecked = false;
-        UnsignedCheck.IsChecked = false;
-        InstallArgsBox.Text = "";
-        UninstallArgsBox.Text = "";
         PreviewPanel.IsVisible = false;
         CheckStatus.Text = "";
         FormHeading.Text = T("Bind a repository to an installed app");
         SaveBindingButton.Content = T("Save binding");
+    }
+
+    private void InvalidatePreview(string? message = null)
+    {
+        _checkSequence++;
+        _preview = null;
+        _previewSignature = null;
+        PreviewPanel.IsVisible = false;
+        if (message is not null)
+            CheckStatus.Text = message;
+    }
+
+    private void OnOptionChanged()
+    {
+        if (_updating)
+            return;
+        if (_preview is not null || _previewSignature is not null)
+            InvalidatePreview(T("Options changed. Check the repository again before saving."));
     }
 
     private void OnRepositoryEdited()
@@ -339,13 +409,13 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             return;
         string input = RepoBox.Text?.Trim() ?? "";
         bool valid = GitHubBinding.TryParseRepository(input, out string repository);
-        if (_preview is not null && (!valid || !string.Equals(repository, _preview.Repository, StringComparison.OrdinalIgnoreCase)))
+        if (_fromSuggestion && (!valid || !string.Equals(repository, _suggestedRepository, StringComparison.OrdinalIgnoreCase)))
         {
-            _preview = null;
-            _assetOverride = null;
-            PreviewPanel.IsVisible = false;
-            CheckStatus.Text = "";
+            _fromSuggestion = false;
+            _suggestedRepository = null;
         }
+        if (_preview is not null && (!valid || !string.Equals(repository, _preview.Repository, StringComparison.OrdinalIgnoreCase)))
+            InvalidatePreview("");
         if (_editing is not null && (!valid || !string.Equals(repository, _editing.Repository, StringComparison.OrdinalIgnoreCase)))
         {
             _editing = null;
@@ -383,6 +453,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         bool sameRepository = _editing is not null
             && string.Equals(_editing.Repository, repository, StringComparison.OrdinalIgnoreCase);
         GitHubBinding? existing = sameRepository ? _editing : null;
+        bool autoMatched = existing?.AutoMatched
+            ?? (_fromSuggestion && string.Equals(_suggestedRepository, repository, StringComparison.OrdinalIgnoreCase));
         return new GitHubBinding
         {
             Repository = repository,
@@ -391,16 +463,19 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             UninstallPerMachine = app?.PerMachine ?? existing?.UninstallPerMachine,
             Publisher = app?.Publisher ?? existing?.Publisher,
             AssetPattern = _assetOverride,
-            AssetPatternMode = "exact",
+            AssetPatternMode = _assetOverrideMode,
             Channel = PreReleaseCheck.IsChecked == true ? "pre-release" : "stable",
             AllowUnsigned = UnsignedCheck.IsChecked == true,
             InstallArguments = NullIfEmpty(InstallArgsBox.Text),
             UninstallArguments = NullIfEmpty(UninstallArgsBox.Text),
-            Scope = existing?.Scope,
-            AutoMatched = existing?.AutoMatched ?? false,
+            Scope = app is not null ? (app.PerMachine ? "machine" : "user") : existing?.Scope,
+            AutoMatched = autoMatched,
             AddedAt = existing?.AddedAt ?? DateTimeOffset.UtcNow.ToString("O"),
         };
     }
+
+    private static string PreviewSignature(GitHubBinding binding) =>
+        $"{binding.Repository}|{binding.Channel}|{binding.Architecture}|{binding.AssetExtension}";
 
     private async Task CheckAsync()
     {
@@ -413,29 +488,35 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         if (!GitHubBinding.TryParseRepository(input, out string repository))
         {
             CheckStatus.Text = T("Enter a GitHub repository address, such as https://github.com/owner/repo.");
-            PreviewPanel.IsVisible = false;
-            _preview = null;
+            InvalidatePreview();
             return;
         }
 
         GitHubBinding draft = BuildDraft(repository);
+        int sequence = ++_checkSequence;
         _preview = null;
+        _previewSignature = null;
         PreviewPanel.IsVisible = false;
         CheckButton.IsEnabled = false;
         CheckStatus.Text = T("Checking {0}...", repository);
         try
         {
             GitHubBindingPreview preview = await Task.Run(() => Manager.Preview(draft, forceRefresh: true));
+            if (sequence != _checkSequence)
+                return; // a newer check, edit or option change superseded this answer
             _preview = preview;
+            _previewSignature = PreviewSignature(draft);
             ShowPreview(preview);
         }
         catch (Exception ex)
         {
-            CheckStatus.Text = ex.Message;
+            if (sequence == _checkSequence)
+                CheckStatus.Text = ex.Message;
         }
         finally
         {
-            CheckButton.IsEnabled = true;
+            if (sequence == _checkSequence)
+                CheckButton.IsEnabled = true;
         }
     }
 
@@ -489,11 +570,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             foreach (ReleaseAsset asset in _previewAssets)
                 AssetCombo.Items.Add($"{asset.Name} ({FormatSize(asset.Size)})");
             int index = 0;
-            if (_assetOverride is { Length: > 0 } name)
+            if (!string.IsNullOrWhiteSpace(_assetOverride) && preview.SelectedAsset is { } selected)
             {
                 for (int i = 0; i < _previewAssets.Count; i++)
                 {
-                    if (_previewAssets[i].Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    if (_previewAssets[i].Name.Equals(selected.Name, StringComparison.OrdinalIgnoreCase))
                     {
                         index = i + 1;
                         break;
@@ -512,9 +593,18 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     {
         if (_updating)
             return;
-        _assetOverride = AssetCombo.SelectedIndex > 0 && AssetCombo.SelectedIndex - 1 < _previewAssets.Count
-            ? _previewAssets[AssetCombo.SelectedIndex - 1].Name
-            : null;
+        if (AssetCombo.SelectedIndex > 0 && AssetCombo.SelectedIndex - 1 < _previewAssets.Count)
+        {
+            // Remember the chosen variant as a stable rule (version digits become wildcards),
+            // so the next release with a new version number keeps picking the same variant.
+            _assetOverride = AssetMatcher.BuildStablePattern(_previewAssets[AssetCombo.SelectedIndex - 1].Name);
+            _assetOverrideMode = "regex";
+        }
+        else
+        {
+            _assetOverride = null;
+            _assetOverrideMode = "exact";
+        }
         UpdateAssetHint();
     }
 
@@ -525,9 +615,17 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             AssetHint.Text = "";
             return;
         }
-        ReleaseAsset? selected = _assetOverride is { Length: > 0 } name
-            ? _previewAssets.FirstOrDefault(asset => asset.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            : _preview.SelectedAsset;
+        ReleaseAsset? selected;
+        if (!string.IsNullOrWhiteSpace(_assetOverride))
+        {
+            selected = AssetMatcher.ForPattern(_preview.AllAssets, _assetOverride, _assetOverrideMode,
+                AssetMatcher.ResolveArchitecture(null));
+            AssetHint.Text = selected is null
+                ? T("The selected rule matches no asset in this release. Pick another one or check again.")
+                : T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size));
+            return;
+        }
+        selected = _preview.SelectedAsset;
         AssetHint.Text = selected is null
             ? T("No asset is selected yet. Pick one above.")
             : T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size));
@@ -537,9 +635,18 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     {
         if (Manager is null)
             return;
-        if (_preview is null || !_preview.Ok)
+        string input = RepoBox.Text?.Trim() ?? "";
+        if (!GitHubBinding.TryParseRepository(input, out string repository))
         {
-            CheckStatus.Text = T("Check the repository before saving.");
+            CheckStatus.Text = T("Enter a GitHub repository address, such as https://github.com/owner/repo.");
+            return;
+        }
+        GitHubBinding draft = BuildDraft(repository);
+        if (_preview is null || !_preview.Ok || _preview.Error is not null
+            || !string.Equals(_preview.Repository, repository, StringComparison.OrdinalIgnoreCase)
+            || _previewSignature != PreviewSignature(draft))
+        {
+            CheckStatus.Text = T("Check the repository again before saving.");
             return;
         }
         bool sameRepository = _editing is not null
@@ -550,16 +657,61 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             return;
         }
 
-        GitHubBinding binding = BuildDraft(_preview.Repository);
-        binding.AssetPattern = AssetCombo.SelectedIndex > 0 && AssetCombo.SelectedIndex - 1 < _previewAssets.Count
-            ? _previewAssets[AssetCombo.SelectedIndex - 1].Name
-            : null;
-        binding.AssetPatternMode = "exact";
-        GitHubBindingStore.Upsert(binding);
-        Manager.NotifyBindingsChanged();
-        ResetForm();
-        await RefreshTrackedAsync();
-        await RefreshSuggestionsAsync();
+        int selectedIndex = AssetCombo.SelectedIndex;
+        if (selectedIndex > 0 && selectedIndex - 1 < _previewAssets.Count)
+        {
+            string chosen = _previewAssets[selectedIndex - 1].Name;
+            draft.AssetPattern = AssetMatcher.BuildStablePattern(chosen);
+            draft.AssetPatternMode = "regex";
+        }
+        else
+        {
+            draft.AssetPattern = null;
+            draft.AssetPatternMode = "exact";
+        }
+
+        // Resolve the final binding once more before saving: the repository must be readable,
+        // the selection must still be installable, and a hand-picked asset must still resolve to
+        // the exact variant the user chose (never silently fall back to another asset).
+        SaveBindingButton.IsEnabled = false;
+        try
+        {
+            GitHubBindingPreview fresh = await Task.Run(() => Manager.Preview(draft, forceRefresh: false));
+            if (!fresh.Ok || fresh.Error is not null || fresh.Problem is not null || fresh.SelectedAsset is null)
+            {
+                _preview = fresh;
+                _previewSignature = PreviewSignature(draft);
+                ShowPreview(fresh);
+                CheckStatus.Text = fresh.Error ?? fresh.Problem ?? T("The repository could not be resolved. Check it again.");
+                return;
+            }
+            if (selectedIndex > 0)
+            {
+                string expected = _previewAssets[selectedIndex - 1].Name;
+                if (!string.Equals(fresh.SelectedAsset.Name, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    _preview = fresh;
+                    _previewSignature = PreviewSignature(draft);
+                    ShowPreview(fresh);
+                    CheckStatus.Text = T("The selected asset is not available in the latest release. Review the new selection before saving.");
+                    return;
+                }
+            }
+            GitHubBindingStore.Upsert(draft);
+            _bindingsChanged = true;
+            Manager.NotifyBindingsChanged();
+            ResetForm();
+            await RefreshTrackedAsync();
+            await RefreshSuggestionsAsync();
+        }
+        catch (Exception ex)
+        {
+            CheckStatus.Text = ex.Message;
+        }
+        finally
+        {
+            SaveBindingButton.IsEnabled = true;
+        }
     }
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

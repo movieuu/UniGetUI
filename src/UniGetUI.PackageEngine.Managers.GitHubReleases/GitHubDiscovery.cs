@@ -71,15 +71,22 @@ public static class GitHubDiscovery
         HashSet<string> boundRepositories = existing
             .Select(binding => binding.PackageId)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        HashSet<string> boundApps = existing
-            .Where(binding => !string.IsNullOrWhiteSpace(binding.UninstallKey))
-            .Select(binding => binding.UninstallKey!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // An uninstall key only identifies an app within its scope: HKCU and HKLM can hold
+        // different apps under the same subkey name.
+        HashSet<string> boundKeysAnyScope = existing
+            .Where(binding => !string.IsNullOrWhiteSpace(binding.UninstallKey) && binding.UninstallPerMachine is null)
+            .Select(binding => binding.UninstallKey!.ToLowerInvariant())
+            .ToHashSet(StringComparer.Ordinal);
+        HashSet<(string Key, bool PerMachine)> boundApps = existing
+            .Where(binding => !string.IsNullOrWhiteSpace(binding.UninstallKey) && binding.UninstallPerMachine is not null)
+            .Select(binding => (binding.UninstallKey!.ToLowerInvariant(), binding.UninstallPerMachine!.Value))
+            .ToHashSet();
 
         List<GitHubSuggestion> suggestions = [];
         foreach (InstalledAppInfo app in ListInstalledApps())
         {
-            if (boundApps.Contains(app.Key))
+            string key = app.Key.ToLowerInvariant();
+            if (boundKeysAnyScope.Contains(key) || boundApps.Contains((key, app.PerMachine)))
                 continue;
             foreach (string? url in new[] { app.InfoUrl, app.UpdateUrl })
             {
