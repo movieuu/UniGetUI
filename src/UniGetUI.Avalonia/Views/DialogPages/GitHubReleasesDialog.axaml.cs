@@ -19,6 +19,10 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 {
     private static GitHubReleases? Manager => PEInterface.GitHubReleases;
 
+    // One manifest scan at a time across dialog instances, so closing and reopening the dialog
+    // does not run two scans over the WinGet index at once.
+    private static readonly SemaphoreSlim ScanGate = new(1, 1);
+
     private IReadOnlyList<InstalledAppInfo> _apps = [];
     private IReadOnlyList<InstalledAppInfo> _visibleApps = [];
     private GitHubBinding? _editing;
@@ -36,6 +40,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private int _checkSequence;
     private int _searchSequence;
     private bool _scanningManifests;
+    private bool _closed;
     private string? _previewSignature;
     private bool _bindingsChanged;
     private bool _updating;
@@ -62,6 +67,12 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private static string T(string text) => CoreTools.Translate(text);
 
     private static string T(string text, params object[] args) => CoreTools.Translate(text, args);
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closed = true;
+        base.OnClosed(e);
+    }
 
     private void ApplyLabels()
     {
@@ -141,6 +152,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     {
         (IReadOnlyList<(string AppId, IPackage Package)> rows, Dictionary<string, string> manifestRepositories) =
             await LoadWinGetManifestsAsync();
+        if (_closed)
+            return;
         IReadOnlyList<GitHubSuggestion> suggestions;
         try
         {
@@ -151,6 +164,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             suggestions = [];
             SuggestedEmpty.Text = ex.Message;
         }
+        if (_closed)
+            return;
         FillSuggestions(suggestions);
         if (rows.Count > 0 && !_scanningManifests)
             _ = ScanManifestsAsync(rows, manifestRepositories);
@@ -225,41 +240,66 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         Dictionary<string, string> repositories)
     {
         _scanningManifests = true;
+        await ScanGate.WaitAsync();
         try
         {
             Dictionary<string, GitHubWinGetEntry> cache = await Task.Run(() =>
                 GitHubWinGetCache.Load().ToDictionary(entry => entry.Id, StringComparer.OrdinalIgnoreCase));
             DateTimeOffset now = DateTimeOffset.UtcNow;
+            // Rebuild the mapping from the latest cache: a scan that ran while this dialog was
+            // opening may have written entries after this dialog read the cache.
+            foreach ((string appId, IPackage package) in rows)
+            {
+                if (cache.TryGetValue(package.Id, out GitHubWinGetEntry? cached)
+                    && GitHubWinGetCache.IsFresh(cached, now)
+                    && cached.Repository is { Length: > 0 } repository)
+                    repositories[appId] = repository;
+                else
+                    repositories.Remove(appId);
+            }
             List<(string AppId, IPackage Package)> stale = rows
                 .Where(row => !cache.TryGetValue(row.Package.Id, out GitHubWinGetEntry? entry)
                     || !GitHubWinGetCache.IsFresh(entry, now))
                 .ToList();
             if (stale.Count == 0)
+            {
+                if (!_closed)
+                    FillSuggestions(await Task.Run(() => GitHubDiscovery.SuggestBindings(repositories)));
                 return;
-            SuggestedProgress.IsVisible = true;
-            SuggestedProgress.Text = T("Reading WinGet manifests for GitHub links ({0} apps)...", stale.Count);
+            }
+            if (!_closed)
+            {
+                SuggestedProgress.IsVisible = true;
+                SuggestedProgress.Text = T("Reading WinGet manifests for GitHub links ({0} apps)...", stale.Count);
+            }
             IReadOnlyDictionary<string, IReadOnlyList<string>> urls = await Task.Run(() =>
                 WinGet.TryGetInstallerUrls(stale.Select(row => row.Package).ToArray()));
             DateTimeOffset checkedAt = DateTimeOffset.UtcNow;
+            List<GitHubWinGetEntry> scanned = [];
             foreach ((string appId, IPackage package) in stale)
             {
                 string? repository = urls.TryGetValue(package.Id, out IReadOnlyList<string>? installerUrls)
                     ? GitHubDiscovery.FindRepository(installerUrls)
                     : null;
-                cache[package.Id] = new GitHubWinGetEntry
+                scanned.Add(new GitHubWinGetEntry
                 {
                     Id = package.Id,
                     Repository = repository,
                     CheckedAt = checkedAt.ToString("O"),
-                };
+                });
                 if (repository is not null)
                     repositories[appId] = repository;
                 else
                     repositories.Remove(appId);
             }
-            await Task.Run(() => GitHubWinGetCache.Save(cache.Values));
+            // Merge only the packages this scan read, so entries another scan wrote meanwhile
+            // are kept.
+            await Task.Run(() => GitHubWinGetCache.Merge(scanned));
+            if (_closed)
+                return;
             IReadOnlyList<GitHubSuggestion> suggestions = await Task.Run(() => GitHubDiscovery.SuggestBindings(repositories));
-            FillSuggestions(suggestions);
+            if (!_closed)
+                FillSuggestions(suggestions);
         }
         catch (Exception ex)
         {
@@ -268,7 +308,9 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         finally
         {
             _scanningManifests = false;
-            SuggestedProgress.IsVisible = false;
+            if (!_closed)
+                SuggestedProgress.IsVisible = false;
+            ScanGate.Release();
         }
     }
 
@@ -871,7 +913,10 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private async Task SearchRepositoriesAsync()
     {
         InstalledAppInfo? app = SelectedApp();
-        string query = app?.DisplayName ?? AppFilterBox.Text?.Trim() ?? "";
+        string filter = AppFilterBox.Text?.Trim() ?? "";
+        // Text the user typed in the filter box wins, so it can refine or replace the name of
+        // the selected app. Otherwise search the app's name without its version and bitness.
+        string query = filter.Length > 0 ? filter : GitHubDiscovery.SearchName(app?.DisplayName);
         if (query.Length == 0)
         {
             SearchStatus.Text = T("Choose an installed app first, or type part of its name in the filter box.");

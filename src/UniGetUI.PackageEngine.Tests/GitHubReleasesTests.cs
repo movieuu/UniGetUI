@@ -539,6 +539,102 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Empty(GitHubDiscovery.SearchRepositories("  "));
     }
 
+    [Theory]
+    [InlineData("BCUninstaller 6.3.0.0", "BCUninstaller")]
+    [InlineData("Gopeed 版本 2.0.0", "Gopeed")]
+    [InlineData("Game Cheats Manager 版本 2.5.5", "Game Cheats Manager")]
+    [InlineData("PiliPlus 版本 2.2.1+5655", "PiliPlus")]
+    [InlineData("Tool (64-bit)", "Tool")]
+    [InlineData("Tool（64 位）", "Tool")]
+    [InlineData("Python 3.12.4 (64-bit)", "Python")]
+    [InlineData("7-Zip 24.09 (x64)", "7-Zip")]
+    [InlineData("VoiceStudio 0.5.7", "VoiceStudio")]
+    [InlineData("Updainium", "Updainium")]
+    [InlineData("  Tool  ", "Tool")]
+    [InlineData("", "")]
+    public void CleansDisplayNamesForSearch(string displayName, string expected) =>
+        Assert.Equal(expected, GitHubDiscovery.SearchName(displayName));
+
+    [Fact]
+    public void SearchesRepositoriesWithCleanedDisplayNames()
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"items":[]}""", Encoding.UTF8, "application/json"),
+        });
+        GitHubClient.HandlerFactory = () => handler;
+
+        Assert.Empty(GitHubDiscovery.SearchRepositories(GitHubDiscovery.SearchName("BCUninstaller 6.3.0.0")));
+        Assert.Empty(GitHubDiscovery.SearchRepositories(GitHubDiscovery.SearchName("Game Cheats Manager 版本 2.5.5")));
+        Assert.Empty(GitHubDiscovery.SearchRepositories(GitHubDiscovery.SearchName("Gopeed 版本 2.0.0")));
+
+        Assert.Equal(3, handler.Requests.Count);
+        string versioned = handler.Requests[0].RequestUri!.OriginalString;
+        Assert.Contains("q=" + Uri.EscapeDataString("BCUninstaller in:name"), versioned);
+        Assert.DoesNotContain("6.3.0.0", versioned);
+        string phrase = handler.Requests[1].RequestUri!.OriginalString;
+        Assert.Contains("q=" + Uri.EscapeDataString("\"Game Cheats Manager\" in:name"), phrase);
+        Assert.DoesNotContain("2.5.5", phrase);
+        string single = handler.Requests[2].RequestUri!.OriginalString;
+        Assert.Contains("q=" + Uri.EscapeDataString("Gopeed in:name"), single);
+        Assert.DoesNotContain("2.0.0", single);
+    }
+
+    [Fact]
+    public void MergesWinGetManifestLinksWithoutDroppingOtherPackages()
+    {
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        try
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            GitHubWinGetCache.Save(
+            [
+                new GitHubWinGetEntry { Id = "Owner.Kept", Repository = "owner/kept", CheckedAt = now.ToString("O") },
+                new GitHubWinGetEntry { Id = "Owner.Updated", Repository = "owner/old", CheckedAt = now.ToString("O") },
+            ]);
+            GitHubWinGetCache.Merge(
+            [
+                new GitHubWinGetEntry { Id = "Owner.Updated", Repository = "owner/new", CheckedAt = now.AddMinutes(1).ToString("O") },
+                new GitHubWinGetEntry { Id = "Owner.Added", Repository = null, CheckedAt = now.AddMinutes(1).ToString("O") },
+            ]);
+
+            IReadOnlyList<GitHubWinGetEntry> loaded = GitHubWinGetCache.Load();
+            Assert.Equal(3, loaded.Count);
+            Assert.Equal("owner/kept", loaded.Single(entry => entry.Id == "Owner.Kept").Repository);
+            Assert.Equal("owner/new", loaded.Single(entry => entry.Id == "Owner.Updated").Repository);
+            Assert.Null(loaded.Single(entry => entry.Id == "Owner.Added").Repository);
+        }
+        finally
+        {
+            GitHubWinGetCache.TestPathOverride = null;
+        }
+    }
+
+    [Fact]
+    public void MatchesPerUserMsiUnderMachineHiveAcrossBothSides()
+    {
+        ArpEntry perUserMsi = Entry("{TOOL}", "Tool", "1.0", perMachine: false) with
+        {
+            Location = new ArpInstalledEntry(ArpHive.Machine, ArpView.Registry64, "{TOOL}"),
+        };
+        ArpEntries.Source = () => [perUserMsi];
+
+        InstalledAppInfo app = Assert.Single(GitHubDiscovery.ListInstalledApps());
+        Assert.False(app.PerMachine);
+        Assert.True(app.LocatedInMachineHive);
+
+        // The WinGet row names the same ARP entry through its registry hive, so both sides
+        // must produce the same id even though the product is installed per user.
+        string appId = GitHubDiscovery.AppId(app);
+        Assert.Equal("machine|{tool}", appId);
+        Assert.Equal(GitHubDiscovery.AppId("{TOOL}", inMachineHive: true), appId);
+
+        GitHubSuggestion suggestion = Assert.Single(GitHubDiscovery.SuggestBindings(
+            new Dictionary<string, string> { [appId] = "https://github.com/owner/tool/releases/download/v1.0.0/Tool-Setup.exe" }));
+        Assert.Equal("owner/tool", suggestion.Repository);
+        Assert.Equal(GitHubDiscovery.WinGetSource, suggestion.Source);
+    }
+
     [Fact]
     public void StoresAndReloadsBindings()
     {

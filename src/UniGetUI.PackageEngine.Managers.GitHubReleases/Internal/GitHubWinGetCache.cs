@@ -78,4 +78,20 @@ public static class GitHubWinGetCache
             }
         }
     }
+
+    /// <summary>
+    /// Saves the given entries over the latest cache on disk, keeping the entries of other
+    /// packages that were written after this scan read the cache.
+    /// </summary>
+    public static void Merge(IEnumerable<GitHubWinGetEntry> updates)
+    {
+        lock (Gate)
+        {
+            Dictionary<string, GitHubWinGetEntry> merged = Load()
+                .ToDictionary(entry => entry.Id, StringComparer.OrdinalIgnoreCase);
+            foreach (GitHubWinGetEntry entry in updates)
+                merged[entry.Id] = entry;
+            Save(merged.Values);
+        }
+    }
 }

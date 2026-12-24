@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using UniGetUI.Core.Logging;
 using UniGetUI.PackageEngine.Interfaces;
@@ -7,7 +8,11 @@ using UniGetUI.PackageEngine.Managers.WinInstallerManager.Internal;
 
 namespace UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 
-/// <summary>An app in Apps and Features that a GitHub repository can be bound to.</summary>
+/// <summary>
+/// An app in Apps and Features that a GitHub repository can be bound to. <c>PerMachine</c> is the
+/// installation scope, while <c>LocatedInMachineHive</c> says where the ARP entry lives: a per-user
+/// Windows Installer product is registered under HKLM too, so the two differ for those apps.
+/// </summary>
 public sealed record InstalledAppInfo(
     string Key,
     bool PerMachine,
@@ -16,7 +21,8 @@ public sealed record InstalledAppInfo(
     string? Publisher,
     string? InstallLocation,
     string? InfoUrl,
-    string? UpdateUrl);
+    string? UpdateUrl,
+    bool LocatedInMachineHive = false);
 
 /// <summary>An installed app whose WinGet manifest or publisher information points at a GitHub repository.</summary>
 public sealed record GitHubSuggestion(InstalledAppInfo App, string Repository, string Source = GitHubDiscovery.PublisherSource);
@@ -47,11 +53,15 @@ public static class GitHubDiscovery
     /// <summary>The suggestion came from the installer URL of the app's WinGet manifest.</summary>
     public const string WinGetSource = "winget";
 
-    /// <summary>Identifies an installed app by its uninstall key within its scope.</summary>
-    public static string AppId(InstalledAppInfo app) => AppId(app.Key, app.PerMachine);
+    /// <summary>
+    /// Identifies an installed app by its uninstall key within its registry hive. Both the app
+    /// list and the WinGet package mapping use the ARP location, so a per-user MSI registered
+    /// under HKLM gets the same id on both sides.
+    /// </summary>
+    public static string AppId(InstalledAppInfo app) => AppId(app.Key, app.LocatedInMachineHive);
 
-    public static string AppId(string key, bool perMachine) =>
-        $"{(perMachine ? "machine" : "user")}|{key.ToLowerInvariant()}";
+    public static string AppId(string key, bool inMachineHive) =>
+        $"{(inMachineHive ? "machine" : "user")}|{key.ToLowerInvariant()}";
 
     public static IReadOnlyList<InstalledAppInfo> ListInstalledApps()
     {
@@ -61,6 +71,9 @@ public static class GitHubDiscovery
             if (entry.Hidden || string.IsNullOrWhiteSpace(entry.DisplayName))
                 continue;
             (string? infoUrl, string? updateUrl) = ReadLinks(entry);
+            bool locatedInMachineHive = entry.Location is ArpInstalledEntry location
+                ? location.Hive == ArpHive.Machine
+                : entry.PerMachine;
             apps.Add(new InstalledAppInfo(
                 entry.Key,
                 entry.PerMachine,
@@ -69,7 +82,8 @@ public static class GitHubDiscovery
                 entry.Publisher,
                 entry.InstallLocation,
                 infoUrl,
-                updateUrl));
+                updateUrl,
+                locatedInMachineHive));
         }
         return apps.OrderBy(app => app.DisplayName, StringComparer.CurrentCultureIgnoreCase).ToArray();
     }
@@ -142,6 +156,43 @@ public static class GitHubDiscovery
         if (string.IsNullOrWhiteSpace(url) || !url.Contains("github.com/", StringComparison.OrdinalIgnoreCase))
             return false;
         return GitHubBinding.TryParseRepository(url, out repository);
+    }
+
+    private static readonly Regex TrailingParenthetical = new(
+        @"\s*[\(（][^\(\)（）]*[\)）]\s*$", RegexOptions.Compiled);
+
+    private static readonly Regex TrailingVersion = new(
+        @"\s+(?:版本\s*)?v?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z][0-9A-Za-z.\-+]*)?$", RegexOptions.Compiled);
+
+    private static readonly Regex TrailingVersionWord = new(
+        @"\s*版本\s*v?\d+(?:\.\d+)*$", RegexOptions.Compiled);
+
+    private static readonly Regex TrailingArchitecture = new(
+        @"\s+(?:x64|x86|x86_64|amd64|arm64|64-bit|32-bit)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// Turns an app's display name into a GitHub search term. Display names in Apps and Features
+    /// often end with the version ("BCUninstaller 6.3.0.0", "Gopeed 版本 2.0.0") or a bitness
+    /// note ("Tool (64-bit)"), which repository names almost never contain. Falls back to the
+    /// trimmed original when nothing is left.
+    /// </summary>
+    public static string SearchName(string? displayName)
+    {
+        string name = (displayName ?? "").Trim();
+        if (name.Length == 0)
+            return "";
+        string cleaned = name;
+        while (true)
+        {
+            string next = TrailingParenthetical.Replace(cleaned, "").Trim();
+            next = TrailingVersion.Replace(next, "").Trim();
+            next = TrailingVersionWord.Replace(next, "").Trim();
+            next = TrailingArchitecture.Replace(next, "").Trim();
+            if (next.Length == 0 || next == cleaned)
+                break;
+            cleaned = next;
+        }
+        return cleaned.Length > 0 ? cleaned : name;
     }
 
     /// <summary>Searches GitHub repositories by name, most starred first, for the user to pick from.</summary>
