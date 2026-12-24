@@ -452,6 +452,13 @@ public sealed class WinInstallerTests : IDisposable
             Entry("Tool", uninstall: $"\"{uninstaller}\"", quiet: $"\"{uninstaller}\" /quiet"));
         Assert.Equal("--silent", given!.Arguments);
 
+        string nsisUninstaller = Installer(Path.Combine("Program Files", "Tool", "uninst-nsis.exe"));
+        var detected = WinInstallerRunner.UninstallProcess(null, Entry("Tool", uninstall: $"\"{nsisUninstaller}\"", perMachine: false));
+        Assert.Equal((nsisUninstaller, "/S", false), (detected!.FileName, detected.Arguments, detected.Elevated));
+        var declaredExe = WinInstallerRunner.UninstallProcess(new InstallerDetails(InstallerKind.Exe),
+            Entry("Tool", uninstall: $"\"{nsisUninstaller}\"", perMachine: false));
+        Assert.Equal((nsisUninstaller, "/S"), (declaredExe!.FileName, declaredExe.Arguments));
+
         Assert.Null(WinInstallerRunner.UninstallProcess(new InstallerDetails(InstallerKind.Exe), Entry("Tool", uninstall: $"\"{uninstaller}\"")));
         Assert.Null(WinInstallerRunner.UninstallProcess(null, Entry("{1}_is1", uninstall: $"\"{Path.Combine(folder, "missing.exe")}\"")));
         Assert.Null(WinInstallerRunner.UninstallProcess(null, Entry("{1}_is1")));

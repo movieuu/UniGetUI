@@ -219,9 +219,25 @@ internal static class WinInstallerRunner
             return quietCommand with { Elevated = elevated };
         if (entry.UninstallString is null || SplitCommandLine(entry.UninstallString) is not { } command)
             return null;
-        if ((extra ?? InstallerKinds.UninstallArguments(kind)) is not { } silent)
+        // An entry that names no technology (such as one installed from a GitHub release) leaves the
+        // uninstaller's own format as the only evidence of how to run it silently.
+        string? silent = extra ?? InstallerKinds.UninstallArguments(kind)
+            ?? (kind == InstallerKind.Exe ? InstallerKinds.UninstallArguments(DetectUninstaller(command.FileName)) : null);
+        if (silent is null)
             return null;
         return command with { Arguments = $"{command.Arguments} {silent}".Trim(), Elevated = elevated };
+    }
+
+    private static InstallerKind DetectUninstaller(string path)
+    {
+        try
+        {
+            return InstallerKinds.Detect(PeReader.Read(path));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or BadImageFormatException or ArgumentException)
+        {
+            return InstallerKind.Exe;
+        }
     }
 
     internal static InstallerProcess? SplitCommandLine(string commandLine)
