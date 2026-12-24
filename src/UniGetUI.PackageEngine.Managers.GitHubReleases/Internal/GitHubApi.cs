@@ -120,6 +120,13 @@ public sealed class GitHubRateLimitException(string message, DateTimeOffset? res
 }
 
 /// <summary>
+/// The releases of a repository together with where they came from: <see cref="Stale"/> is true
+/// when GitHub could not be reached and the last known list was reused, and <see cref="FetchedAt"/>
+/// is when that list was last fetched from GitHub.
+/// </summary>
+public sealed record GitHubReleasesSnapshot(IReadOnlyList<GitHubRelease> Releases, bool Stale, DateTimeOffset FetchedAt);
+
+/// <summary>
 /// A small read-only client for the GitHub REST API. Responses are cached in memory per
 /// repository and revalidated with ETags; when GitHub cannot be reached the last known answer
 /// is reused so installed apps keep their state.
@@ -145,31 +152,41 @@ public static class GitHubClient
     }
 
     /// <summary>The releases of a repository, newest first, drafts removed.</summary>
-    public static IReadOnlyList<GitHubRelease> GetReleases(string repository, bool forceRefresh = false)
+    public static IReadOnlyList<GitHubRelease> GetReleases(string repository, bool forceRefresh = false) =>
+        FetchReleases(repository, forceRefresh).Releases;
+
+    /// <summary>
+    /// The releases of a repository, newest first, drafts removed. When GitHub cannot be reached
+    /// the last successful list is returned with <see cref="GitHubReleasesSnapshot.Stale"/> set,
+    /// so callers can tell cached data apart from a fresh answer.
+    /// </summary>
+    public static GitHubReleasesSnapshot FetchReleases(string repository, bool forceRefresh = false)
     {
         if (ReleasesCache.TryGetValue(repository, out Cached<IReadOnlyList<GitHubRelease>>? cached)
             && !forceRefresh && DateTimeOffset.UtcNow - cached.FetchedAt < CacheLifetime)
-            return cached.Value;
+            return new GitHubReleasesSnapshot(cached.Value, false, cached.FetchedAt);
 
         try
         {
             (byte[]? json, string? etag) = Get($"{ApiBase}/repos/{repository}/releases?per_page=30", cached?.ETag);
             if (json is null)
             {
-                ReleasesCache[repository] = cached! with { FetchedAt = DateTimeOffset.UtcNow };
-                return cached!.Value;
+                DateTimeOffset revalidatedAt = DateTimeOffset.UtcNow;
+                ReleasesCache[repository] = cached! with { FetchedAt = revalidatedAt };
+                return new GitHubReleasesSnapshot(cached!.Value, false, revalidatedAt);
             }
             GitHubRelease[] releases = JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubReleaseArray) ?? [];
             IReadOnlyList<GitHubRelease> value = releases.Where(release => !release.Draft).ToArray();
-            ReleasesCache[repository] = new Cached<IReadOnlyList<GitHubRelease>>(value, etag, DateTimeOffset.UtcNow);
-            return value;
+            DateTimeOffset fetchedAt = DateTimeOffset.UtcNow;
+            ReleasesCache[repository] = new Cached<IReadOnlyList<GitHubRelease>>(value, etag, fetchedAt);
+            return new GitHubReleasesSnapshot(value, false, fetchedAt);
         }
         catch (Exception ex) when (ex is not GitHubNotFoundException and not GitHubAuthenticationException and not GitHubRateLimitException)
         {
             if (cached is not null)
             {
-                Logger.Warn($"GitHub releases of {repository} could not be refreshed ({ex.Message}); using the last known list.");
-                return cached.Value;
+                Logger.Warn($"GitHub releases of {repository} could not be refreshed ({ex.Message}); using the last known list from {cached.FetchedAt:yyyy-MM-dd HH:mm}.");
+                return new GitHubReleasesSnapshot(cached.Value, true, cached.FetchedAt);
             }
             throw;
         }

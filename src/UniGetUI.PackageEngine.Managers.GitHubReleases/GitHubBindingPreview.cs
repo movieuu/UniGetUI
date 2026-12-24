@@ -21,12 +21,18 @@ public sealed record GitHubBindingPreview(
     string? Problem,
     IReadOnlyList<ReleaseAsset> WindowsAssets,
     IReadOnlyList<ReleaseAsset> AllAssets,
-    string? Error);
+    string? Error,
+    DateTimeOffset? CachedFrom = null);
 
-/// <summary>How a tracked repository stands right now: what is installed, what is published, and any problem.</summary>
+/// <summary>
+/// How a tracked repository stands right now: what is installed, what is published, and any
+/// problem. <see cref="CachedFrom"/> is set when GitHub could not be reached and the answer comes
+/// from the last known release list, fetched at that moment.
+/// </summary>
 public sealed record GitHubBindingStatus(
     string? InstalledVersion,
     string? LatestVersion,
     bool HasUpdate,
     string? Problem,
-    string? AssetName);
+    string? AssetName,
+    DateTimeOffset? CachedFrom = null);

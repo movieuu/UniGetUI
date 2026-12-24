@@ -23,6 +23,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private IReadOnlyList<ReleaseAsset> _previewAssets = [];
     private string? _assetOverride;
     private string _assetOverrideMode = "exact";
+    private string? _assetExtension;
+    private bool _assetSelectionDirty;
+    private int _assetOptionOffset = 1;
+    private string? _previewRule;
+    private int _inFlightChecks;
     private bool _fromSuggestion;
     private string? _suggestedRepository;
     private int _checkSequence;
@@ -189,6 +194,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             parts.Add(T("Includes pre-releases"));
         if (binding.AllowUnsigned)
             parts.Add(T("Unsigned installers allowed"));
+        if (status.CachedFrom is { } cachedAt)
+            parts.Add(T("Offline: showing cached data last updated {0}", cachedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")));
         text.Children.Add(new TextBlock
         {
             Text = string.Join(" · ", parts),
@@ -313,6 +320,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         _suggestedRepository = null;
         _assetOverride = binding.AssetPattern;
         _assetOverrideMode = string.IsNullOrWhiteSpace(binding.AssetPatternMode) ? "exact" : binding.AssetPatternMode;
+        _assetExtension = binding.AssetExtension;
+        _assetSelectionDirty = false;
         _updating = true;
         try
         {
@@ -361,9 +370,14 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         _suggestedRepository = null;
         _preview = null;
         _previewSignature = null;
+        _previewRule = null;
         _assetOverride = null;
         _assetOverrideMode = "exact";
+        _assetExtension = null;
+        _assetSelectionDirty = false;
+        _assetOptionOffset = 1;
         _checkSequence++;
+        CheckButton.IsEnabled = true;
         _updating = true;
         try
         {
@@ -390,7 +404,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         _checkSequence++;
         _preview = null;
         _previewSignature = null;
+        _previewRule = null;
         PreviewPanel.IsVisible = false;
+        // The invalidated check may still be in flight; its answer will be discarded, but the
+        // user must be able to start a new one right away.
+        CheckButton.IsEnabled = true;
         if (message is not null)
             CheckStatus.Text = message;
     }
@@ -464,6 +482,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             Publisher = app?.Publisher ?? existing?.Publisher,
             AssetPattern = _assetOverride,
             AssetPatternMode = _assetOverrideMode,
+            AssetExtension = _assetExtension,
             Channel = PreReleaseCheck.IsChecked == true ? "pre-release" : "stable",
             AllowUnsigned = UnsignedCheck.IsChecked == true,
             InstallArguments = NullIfEmpty(InstallArgsBox.Text),
@@ -494,8 +513,10 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
         GitHubBinding draft = BuildDraft(repository);
         int sequence = ++_checkSequence;
+        _inFlightChecks++;
         _preview = null;
         _previewSignature = null;
+        _previewRule = null;
         PreviewPanel.IsVisible = false;
         CheckButton.IsEnabled = false;
         CheckStatus.Text = T("Checking {0}...", repository);
@@ -505,6 +526,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             if (sequence != _checkSequence)
                 return; // a newer check, edit or option change superseded this answer
             _preview = preview;
+            _previewRule = CurrentRuleKey();
             _previewSignature = PreviewSignature(draft);
             ShowPreview(preview);
         }
@@ -515,7 +537,10 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
         finally
         {
-            if (sequence == _checkSequence)
+            // The button is re-enabled by whichever check is still relevant, or as soon as no
+            // check is in flight any more: an invalidated check never leaves it disabled.
+            _inFlightChecks = Math.Max(0, _inFlightChecks - 1);
+            if (sequence == _checkSequence || _inFlightChecks == 0)
                 CheckButton.IsEnabled = true;
         }
     }
@@ -524,7 +549,35 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     {
         PreviewPanel.IsVisible = true;
         PreviewTitle.Text = preview.Info is { FullName.Length: > 0 } info ? info.FullName : preview.Repository;
+        FillAssets(preview);
+        UpdatePreviewSummary();
+        UpdateAssetHint();
+    }
 
+    // Identifies the asset rule a preview was resolved with, so the dialog can tell whether the
+    // user has changed the asset picker since.
+    private string CurrentRuleKey() => $"{_assetOverride}\u001f{_assetOverrideMode}\u001f{_assetExtension}";
+
+    // The asset the current rule selects from the previewed release, using the same rules the
+    // feed applies (an explicit rule is fail-closed, no rule picks the automatic installer).
+    private ReleaseAsset? EffectiveAsset(GitHubBindingPreview preview, bool ruleMatchesPreview)
+    {
+        if (ruleMatchesPreview)
+            return preview.SelectedAsset;
+        return AssetMatcher.Select(preview.AllAssets, new GitHubBinding
+        {
+            Repository = preview.Repository,
+            Architecture = "auto",
+            AssetPattern = _assetOverride,
+            AssetPatternMode = _assetOverrideMode,
+            AssetExtension = _assetExtension,
+        });
+    }
+
+    private void UpdatePreviewSummary()
+    {
+        if (_preview is not { } preview)
+            return;
         List<string> lines = [];
         if (preview.Info?.Description is { Length: > 0 } description)
             lines.Add(description);
@@ -532,31 +585,64 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         {
             lines.Add(error);
             CheckStatus.Text = error;
+            PreviewSummary.Text = string.Join("\n", lines);
+            return;
         }
-        else if (preview.Ok)
+        if (!preview.Ok)
         {
-            if (preview.TagName is { Length: > 0 } tag)
-            {
-                string published = preview.PublishedAt is { } at ? " · " + at.ToLocalTime().ToString("yyyy-MM-dd") : "";
-                lines.Add(T("Latest release: {0} (version {1}){2}", tag, preview.Version ?? "", published));
-                if (preview.Prerelease)
-                    lines.Add(T("This is a pre-release."));
-            }
-            if (preview.SelectedAsset is { } selected)
-                lines.Add(T("Selected asset: {0} ({1})", selected.Name, FormatSize(selected.Size)));
-            if (preview.Problem is { Length: > 0 } problem)
-            {
-                lines.Add(problem);
-                CheckStatus.Text = problem;
-            }
-            else
-            {
-                CheckStatus.Text = T("Ready to bind.");
-            }
+            PreviewSummary.Text = string.Join("\n", lines);
+            return;
+        }
+        if (preview.TagName is { Length: > 0 } tag)
+        {
+            string published = preview.PublishedAt is { } at ? " · " + at.ToLocalTime().ToString("yyyy-MM-dd") : "";
+            lines.Add(T("Latest release: {0} (version {1}){2}", tag, preview.Version ?? "", published));
+            if (preview.Prerelease)
+                lines.Add(T("This is a pre-release."));
+        }
+
+        bool ruleMatchesPreview = _previewRule == CurrentRuleKey();
+        ReleaseAsset? selected = EffectiveAsset(preview, ruleMatchesPreview);
+        string? problem;
+        if (ruleMatchesPreview || preview.TagName is null || preview.AllAssets.Count == 0)
+        {
+            problem = preview.Problem;
+        }
+        else if (selected is null)
+        {
+            problem = !string.IsNullOrWhiteSpace(_assetOverride)
+                ? T("No asset matches the pattern \"{0}\". Pick another one in the binding.", _assetOverride!)
+                : !string.IsNullOrWhiteSpace(_assetExtension)
+                    ? T("No asset with the extension {0} matches this computer. Pick another one in the binding.", _assetExtension!)
+                    : T("No asset matches this computer. Pick one in the binding.");
+        }
+        else if (!AssetMatcher.IsSupportedInstaller(selected.Name))
+        {
+            problem = T("{0} is not an .exe or .msi installer. Portable archives are not supported.", selected.Name);
+        }
+        else
+        {
+            problem = null;
+        }
+
+        if (selected is { } asset)
+            lines.Add(T("Selected asset: {0} ({1})", asset.Name, FormatSize(asset.Size)));
+        if (preview.CachedFrom is { } cachedAt)
+            lines.Add(T("GitHub could not be reached: showing cached data last updated {0}.", cachedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")));
+        if (problem is { Length: > 0 })
+        {
+            lines.Add(problem);
+            CheckStatus.Text = problem;
+        }
+        else if (preview.CachedFrom is not null)
+        {
+            CheckStatus.Text = T("Offline: showing cached data.");
+        }
+        else
+        {
+            CheckStatus.Text = T("Ready to bind.");
         }
         PreviewSummary.Text = string.Join("\n", lines);
-        FillAssets(preview);
-        UpdateAssetHint();
     }
 
     private void FillAssets(GitHubBindingPreview preview)
@@ -567,10 +653,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             _previewAssets = preview.WindowsAssets;
             AssetCombo.Items.Clear();
             AssetCombo.Items.Add(T("Automatic (best match for this computer)"));
-            foreach (ReleaseAsset asset in _previewAssets)
-                AssetCombo.Items.Add($"{asset.Name} ({FormatSize(asset.Size)})");
+            string? rule = !string.IsNullOrWhiteSpace(_assetOverride) ? _assetOverride
+                : !string.IsNullOrWhiteSpace(_assetExtension) ? _assetExtension
+                : null;
             int index = 0;
-            if (!string.IsNullOrWhiteSpace(_assetOverride) && preview.SelectedAsset is { } selected)
+            if (rule is not null && preview.SelectedAsset is { } selected)
             {
                 for (int i = 0; i < _previewAssets.Count; i++)
                 {
@@ -581,6 +668,17 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                     }
                 }
             }
+            _assetOptionOffset = 1;
+            if (rule is not null && index == 0)
+            {
+                // The saved rule matches nothing in this release. Never show "Automatic" as if it
+                // were selected: keep the rule visible and refuse to save it silently replaced.
+                AssetCombo.Items.Add(T("Current rule (no matching asset in this release): {0}", rule));
+                _assetOptionOffset = 2;
+                index = 1;
+            }
+            foreach (ReleaseAsset asset in _previewAssets)
+                AssetCombo.Items.Add($"{asset.Name} ({FormatSize(asset.Size)})");
             AssetCombo.SelectedIndex = index;
         }
         finally
@@ -589,45 +687,52 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
     }
 
+    private ReleaseAsset? AssetAt(int comboIndex)
+    {
+        int i = comboIndex - _assetOptionOffset;
+        return i >= 0 && i < _previewAssets.Count ? _previewAssets[i] : null;
+    }
+
     private void OnAssetChanged()
     {
         if (_updating)
             return;
-        if (AssetCombo.SelectedIndex > 0 && AssetCombo.SelectedIndex - 1 < _previewAssets.Count)
+        int index = AssetCombo.SelectedIndex;
+        if (index == 0)
+        {
+            // The user explicitly went back to the automatic pick.
+            _assetOverride = null;
+            _assetOverrideMode = "exact";
+            _assetExtension = null;
+            _assetSelectionDirty = true;
+        }
+        else if (AssetAt(index) is { } asset)
         {
             // Remember the chosen variant as a stable rule (version digits become wildcards),
             // so the next release with a new version number keeps picking the same variant.
-            _assetOverride = AssetMatcher.BuildStablePattern(_previewAssets[AssetCombo.SelectedIndex - 1].Name);
+            _assetOverride = AssetMatcher.BuildStablePattern(asset.Name);
             _assetOverrideMode = "regex";
+            _assetExtension = null;
+            _assetSelectionDirty = true;
         }
-        else
-        {
-            _assetOverride = null;
-            _assetOverrideMode = "exact";
-        }
+        // Selecting the "current rule" placeholder keeps the existing rule untouched.
+        UpdatePreviewSummary();
         UpdateAssetHint();
     }
 
     private void UpdateAssetHint()
     {
-        if (_preview is null)
+        if (_preview is not { } preview)
         {
             AssetHint.Text = "";
             return;
         }
-        ReleaseAsset? selected;
-        if (!string.IsNullOrWhiteSpace(_assetOverride))
-        {
-            selected = AssetMatcher.ForPattern(_preview.AllAssets, _assetOverride, _assetOverrideMode,
-                AssetMatcher.ResolveArchitecture(null));
-            AssetHint.Text = selected is null
-                ? T("The selected rule matches no asset in this release. Pick another one or check again.")
-                : T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size));
-            return;
-        }
-        selected = _preview.SelectedAsset;
+        ReleaseAsset? selected = EffectiveAsset(preview, _previewRule == CurrentRuleKey());
+        bool hasRule = !string.IsNullOrWhiteSpace(_assetOverride) || !string.IsNullOrWhiteSpace(_assetExtension);
         AssetHint.Text = selected is null
-            ? T("No asset is selected yet. Pick one above.")
+            ? hasRule
+                ? T("The selected rule matches no asset in this release. Pick another one or check again.")
+                : T("No asset is selected yet. Pick one above.")
             : T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size));
     }
 
@@ -657,17 +762,32 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             return;
         }
 
-        int selectedIndex = AssetCombo.SelectedIndex;
-        if (selectedIndex > 0 && selectedIndex - 1 < _previewAssets.Count)
+        if (!_assetSelectionDirty && _preview.Problem is { Length: > 0 } unresolved)
         {
-            string chosen = _previewAssets[selectedIndex - 1].Name;
-            draft.AssetPattern = AssetMatcher.BuildStablePattern(chosen);
-            draft.AssetPatternMode = "regex";
+            // A saved rule that no longer matches must never be replaced by the automatic pick
+            // behind the user's back: choose another asset or Automatic explicitly first.
+            CheckStatus.Text = T("{0} Pick another asset or choose Automatic before saving.", unresolved);
+            return;
         }
-        else
+
+        // Only an explicit change in the asset picker rewrites the rule; otherwise the draft keeps
+        // the rule it was loaded with (including a hand-written AssetExtension).
+        int selectedIndex = AssetCombo.SelectedIndex;
+        ReleaseAsset? chosen = _assetSelectionDirty ? AssetAt(selectedIndex) : null;
+        if (_assetSelectionDirty)
         {
-            draft.AssetPattern = null;
-            draft.AssetPatternMode = "exact";
+            if (chosen is not null)
+            {
+                draft.AssetPattern = AssetMatcher.BuildStablePattern(chosen.Name);
+                draft.AssetPatternMode = "regex";
+                draft.AssetExtension = null;
+            }
+            else
+            {
+                draft.AssetPattern = null;
+                draft.AssetPatternMode = "exact";
+                draft.AssetExtension = null;
+            }
         }
 
         // Resolve the final binding once more before saving: the repository must be readable,
@@ -680,22 +800,21 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             if (!fresh.Ok || fresh.Error is not null || fresh.Problem is not null || fresh.SelectedAsset is null)
             {
                 _preview = fresh;
+                _previewRule = CurrentRuleKey();
                 _previewSignature = PreviewSignature(draft);
                 ShowPreview(fresh);
                 CheckStatus.Text = fresh.Error ?? fresh.Problem ?? T("The repository could not be resolved. Check it again.");
                 return;
             }
-            if (selectedIndex > 0)
+            if (chosen is not null
+                && !string.Equals(fresh.SelectedAsset.Name, chosen.Name, StringComparison.OrdinalIgnoreCase))
             {
-                string expected = _previewAssets[selectedIndex - 1].Name;
-                if (!string.Equals(fresh.SelectedAsset.Name, expected, StringComparison.OrdinalIgnoreCase))
-                {
-                    _preview = fresh;
-                    _previewSignature = PreviewSignature(draft);
-                    ShowPreview(fresh);
-                    CheckStatus.Text = T("The selected asset is not available in the latest release. Review the new selection before saving.");
-                    return;
-                }
+                _preview = fresh;
+                _previewRule = CurrentRuleKey();
+                _previewSignature = PreviewSignature(draft);
+                ShowPreview(fresh);
+                CheckStatus.Text = T("The selected asset is not available in the latest release. Review the new selection before saving.");
+                return;
             }
             GitHubBindingStore.Upsert(draft);
             _bindingsChanged = true;

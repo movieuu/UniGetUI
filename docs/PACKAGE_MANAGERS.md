@@ -83,7 +83,11 @@ repository is followed (stable or pre-release channel, asset, architecture, sile
 whether unsigned installers are allowed) and set a GitHub access token. A hand-picked asset is
 saved as a version-independent rule (the version digits in its file name become wildcards), so the
 same variant keeps being chosen when a later release changes the version number; if that rule no
-longer matches an asset the app reports it instead of silently installing something else. The token
+longer matches an asset the app reports it instead of silently installing something else, and
+saving the binding again keeps the rule until another asset or the automatic pick is chosen
+explicitly. When GitHub cannot be reached, the last release list fetched during the session is
+reused so tracked apps keep their state; the tracked entry then says that cached data is shown,
+and the binding dialog's check shows the same notice. The token
 is optional; it raises the API rate limit from 60 to 5000 requests per hour and is kept in the
 Windows Credential Manager.
 

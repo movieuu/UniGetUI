@@ -6,6 +6,8 @@ namespace UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
 /// The outcome of following one binding: the chosen release, its version and its asset. A
 /// problem describes a reachable repository that has nothing to install (channel, asset, archive);
 /// an error records that the repository could not be read at all (network, 401, 404, rate limit).
+/// <see cref="CachedFrom"/> is set when the answer comes from the last known release list because
+/// GitHub could not be reached, and holds the moment that list was last fetched.
 /// </summary>
 public sealed record GitHubFeedEntry(
     GitHubBinding Binding,
@@ -13,7 +15,8 @@ public sealed record GitHubFeedEntry(
     string Version,
     ReleaseAsset? Asset,
     string? Problem,
-    Exception? Error = null)
+    Exception? Error = null,
+    DateTimeOffset? CachedFrom = null)
 {
     public bool Installable => Release is not null && Asset is not null && Problem is null;
 }

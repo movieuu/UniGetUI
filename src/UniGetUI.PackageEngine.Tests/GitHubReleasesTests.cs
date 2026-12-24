@@ -517,6 +517,46 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Equal("1.2.0", GitHubFeed.VersionOf(offline[0]));
     }
 
+    [Fact]
+    public void OfflineFallbackIsReportedAsCachedDataInsteadOfASilentFreshAnswer()
+    {
+        var handler = new StubHandler(_ => JsonResponse([Release("v1.2.0", assets: ["Tool-x64.exe"])], "\"etag-1\""));
+        GitHubClient.HandlerFactory = () => handler;
+        GitHubBinding binding = Binding(b =>
+        {
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{TOOL}", "Tool", "1.0")];
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        GitHubReleasesSnapshot online = GitHubClient.FetchReleases("owner/repo", forceRefresh: true);
+        Assert.False(online.Stale);
+        Assert.Equal("1.2.0", GitHubFeed.VersionOf(online.Releases[0]));
+
+        // Offline with a previous successful answer: the apps stay usable, and the entry says
+        // the data is the cached list fetched at that earlier moment.
+        handler.Respond = _ => throw new HttpRequestException("The network is unreachable.");
+        GitHubReleasesSnapshot offline = GitHubClient.FetchReleases("owner/repo", forceRefresh: true);
+        Assert.True(offline.Stale);
+        Assert.Equal(online.FetchedAt, offline.FetchedAt);
+        Assert.Equal("1.2.0", GitHubFeed.VersionOf(offline.Releases[0]));
+
+        GitHubFeedEntry staleEntry = manager.Resolve(binding, forceRefresh: true);
+        Assert.Null(staleEntry.Error);
+        Assert.Equal(online.FetchedAt, staleEntry.CachedFrom);
+        Assert.True(staleEntry.Installable);
+
+        // Offline without any cached answer is still a failed request, not cached data.
+        GitHubClient.ForgetCached();
+        GitHubFeedEntry coldEntry = manager.Resolve(binding, forceRefresh: true);
+        Assert.NotNull(coldEntry.Error);
+        Assert.Null(coldEntry.CachedFrom);
+    }
+
     [Theory]
     [InlineData("rate-limit")]
     [InlineData("unauthorized")]

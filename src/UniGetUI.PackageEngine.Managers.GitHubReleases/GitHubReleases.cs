@@ -146,13 +146,14 @@ public sealed class GitHubReleases : PackageManager
 
         try
         {
-            IReadOnlyList<GitHubRelease> releases = GitHubClient.GetReleases(repository, forceRefresh);
-            GitHubFeedEntry entry = GitHubFeed.Resolve(binding, releases);
+            GitHubReleasesSnapshot snapshot = GitHubClient.FetchReleases(repository, forceRefresh);
+            GitHubFeedEntry entry = GitHubFeed.Resolve(binding, snapshot.Releases);
             ReleaseAsset[] assets = entry.Release is null ? [] : GitHubFeed.AssetsOf(entry.Release);
             return new GitHubBindingPreview(true, repository, info, entry.Version, entry.Release?.TagName,
                 entry.Release?.Name, entry.Release?.Body, entry.Release?.HtmlUrl, entry.Release?.PublishedAt,
                 entry.Release?.Prerelease is true, entry.Asset, entry.Problem,
-                AssetMatcher.WindowsInstallers(assets, AssetMatcher.ResolveArchitecture(binding.Architecture)), assets, null);
+                AssetMatcher.WindowsInstallers(assets, AssetMatcher.ResolveArchitecture(binding.Architecture)), assets, null,
+                snapshot.Stale ? snapshot.FetchedAt : null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -173,7 +174,8 @@ public sealed class GitHubReleases : PackageManager
             entry.Installable ? entry.Version : null,
             hasUpdate,
             entry.Problem,
-            entry.Asset?.Name);
+            entry.Asset?.Name,
+            entry.CachedFrom);
     }
 
     internal GitHubBinding? FindBinding(string packageId) => GitHubBindingStore.FindByPackageId(packageId);
@@ -186,8 +188,10 @@ public sealed class GitHubReleases : PackageManager
         {
             if (!currentOnly && _entries is not null && DateTimeOffset.UtcNow - _entriesAt < EntryLifetime)
                 return _entries;
+            // The pending refresh is consumed only when its results are written back below, so a
+            // second listing that starts in parallel (Installed and Updates loaders at once) also
+            // revalidates instead of reading the older HTTP cache.
             forceRefresh = _forceRefresh;
-            _forceRefresh = false;
         }
 
         IReadOnlyList<GitHubBinding> bindings = GitHubBindingStore.Load();
@@ -201,6 +205,8 @@ public sealed class GitHubReleases : PackageManager
             {
                 _entries = entries;
                 _entriesAt = DateTimeOffset.UtcNow;
+                if (forceRefresh)
+                    _forceRefresh = false;
             }
         }
         return entries;
@@ -210,7 +216,10 @@ public sealed class GitHubReleases : PackageManager
     {
         try
         {
-            return GitHubFeed.Resolve(binding, GitHubClient.GetReleases(binding.Repository, forceRefresh));
+            GitHubReleasesSnapshot snapshot = GitHubClient.FetchReleases(binding.Repository, forceRefresh);
+            GitHubFeedEntry entry = GitHubFeed.Resolve(binding, snapshot.Releases);
+            // Offline with a cached answer: keep the apps usable, but say the data is cached.
+            return snapshot.Stale ? entry with { CachedFrom = snapshot.FetchedAt } : entry;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
