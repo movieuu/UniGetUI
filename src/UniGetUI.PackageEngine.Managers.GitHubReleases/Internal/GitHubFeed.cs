@@ -1,3 +1,4 @@
+using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 
 namespace UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
@@ -93,34 +94,35 @@ internal static class GitHubFeed
         if (release is null)
         {
             string problem = requestedVersion is null
-                ? "No release matches the selected channel."
-                : $"Release {requestedVersion} was not found on GitHub.";
+                ? CoreTools.Translate("No release matches the selected channel.")
+                : CoreTools.Translate("Release {0} was not found on GitHub.", requestedVersion);
             return new GitHubFeedEntry(binding, null, "", null, problem);
         }
 
         string version = VersionOf(release);
         ReleaseAsset[] assets = AssetsOf(release);
         if (assets.Length == 0)
-            return new GitHubFeedEntry(binding, release, version, null, "The release has no downloadable assets.");
+            return new GitHubFeedEntry(binding, release, version, null,
+                CoreTools.Translate("The release has no downloadable assets."));
 
         ReleaseAsset? asset = AssetMatcher.Select(assets, binding);
         if (asset is null)
         {
             string problem;
             if (!string.IsNullOrWhiteSpace(binding.AssetPattern))
-                problem = $"No asset matches the pattern \"{binding.AssetPattern}\". Pick another one in the binding.";
+                problem = CoreTools.Translate("No asset matches the pattern \"{0}\". Pick another one in the binding.", binding.AssetPattern);
             else if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
-                problem = $"No asset with the extension {binding.AssetExtension} matches this computer. Pick another one in the binding.";
+                problem = CoreTools.Translate("No asset with the extension {0} matches this computer. Pick another one in the binding.", binding.AssetExtension);
             else if (assets.Any(candidate => candidate.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
-                problem = "This release only publishes portable .zip archives; UniGetUI can only install .exe or .msi packages.";
+                problem = CoreTools.Translate("This release only publishes portable .zip archives; UniGetUI can only install .exe or .msi packages.");
             else
-                problem = "No asset matches this computer. Pick one in the binding.";
+                problem = CoreTools.Translate("No asset matches this computer. Pick one in the binding.");
             return new GitHubFeedEntry(binding, release, version, null, problem);
         }
         if (!AssetMatcher.IsSupportedInstaller(asset.Name))
         {
             return new GitHubFeedEntry(binding, release, version, asset,
-                $"{asset.Name} is not an .exe or .msi installer. Portable archives are not supported.");
+                CoreTools.Translate("{0} is not an .exe or .msi installer. Portable archives are not supported.", asset.Name));
         }
         return new GitHubFeedEntry(binding, release, version, asset, null);
     }

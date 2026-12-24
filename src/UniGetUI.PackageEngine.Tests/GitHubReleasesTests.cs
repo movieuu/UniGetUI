@@ -581,6 +581,61 @@ public sealed class GitHubReleasesTests : IDisposable
     }
 
     [Fact]
+    public void ValidatesTokensBeforeTheyAreStored()
+    {
+        var handler = new StubHandler(request =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.EndsWith("/user", request.RequestUri!.AbsoluteUri);
+            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            return request.Headers.Authorization?.Parameter == "good-token"
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"login":"octocat"}""", Encoding.UTF8, "application/json"),
+                }
+                : StatusResponse(HttpStatusCode.Unauthorized);
+        });
+        GitHubClient.HandlerFactory = () => handler;
+
+        Assert.Equal("octocat", GitHubClient.ValidateToken(" good-token "));
+        GitHubAuthenticationException rejected = Assert.Throws<GitHubAuthenticationException>(() => GitHubClient.ValidateToken("bad-token"));
+        Assert.Equal(GitHubErrors.InvalidTokenMessage, rejected.Message);
+        Assert.Throws<ArgumentException>(() => GitHubClient.ValidateToken("   "));
+    }
+
+    [Fact]
+    public void RequestsTheNewestHundredReleases()
+    {
+        var handler = new StubHandler(_ => JsonResponse([Release("v1.0.0", assets: ["Tool-x64.exe"])]));
+        GitHubClient.HandlerFactory = () => handler;
+
+        GitHubClient.GetReleases("owner/repo", forceRefresh: true);
+        string url = Assert.Single(handler.Requests).RequestUri!.OriginalString;
+        Assert.Contains("/repos/owner/repo/releases?per_page=100", url);
+    }
+
+    [Fact]
+    public void DescribesGitHubErrorsForUsers()
+    {
+        DateTimeOffset reset = new(2026, 1, 2, 3, 4, 0, TimeSpan.Zero);
+        string expectedTime = reset.ToLocalTime().ToString("HH:mm");
+        string anonymous = GitHubErrors.Describe(new GitHubRateLimitException("ignored", reset, authenticated: false));
+        Assert.Contains(expectedTime, anonymous);
+        Assert.DoesNotContain("ignored", anonymous);
+        string authenticated = GitHubErrors.Describe(new GitHubRateLimitException("ignored", reset, authenticated: true));
+        Assert.Contains(expectedTime, authenticated);
+        Assert.NotEqual(anonymous, authenticated);
+
+        string network = GitHubErrors.Describe(new HttpRequestException("The SSL connection could not be established."));
+        Assert.Contains("The SSL connection could not be established.", network);
+        string http = GitHubErrors.Describe(new GitHubHttpException(502, "Bad Gateway"));
+        Assert.Contains("502", http);
+        Assert.Contains("Bad Gateway", http);
+        Assert.NotEmpty(GitHubErrors.Describe(new GitHubNotFoundException(GitHubErrors.NotFoundMessage)));
+        Assert.NotEmpty(GitHubErrors.Describe(new TimeoutException("timed out")));
+    }
+
+    [Fact]
     public void MergesWinGetManifestLinksWithoutDroppingOtherPackages()
     {
         GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");

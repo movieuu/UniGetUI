@@ -130,8 +130,10 @@ public sealed class GitHubReleases : PackageManager
         if (!GitHubBinding.TryParseRepository(binding.Repository, out string repository))
         {
             return new GitHubBindingPreview(false, binding.Repository, null, null, null, null, null, null, null, false,
-                null, "Enter a GitHub repository address, such as https://github.com/owner/repo.",
-                [], [], "Not a GitHub repository address.");
+                null,
+                CoreTools.Translate("Enter a GitHub repository address, such as https://github.com/owner/repo."),
+                [], [],
+                CoreTools.Translate("Not a GitHub repository address."));
         }
 
         GitHubRepoInfo? info = null;
@@ -158,7 +160,7 @@ public sealed class GitHubReleases : PackageManager
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new GitHubBindingPreview(false, repository, info, null, null, null, null, null, null, false,
-                null, null, [], [], ex.Message);
+                null, null, [], [], GitHubErrors.Describe(ex));
         }
     }
 
@@ -224,7 +226,7 @@ public sealed class GitHubReleases : PackageManager
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Logger.Warn($"Could not read the GitHub releases of {binding.Repository}: {ex.Message}");
-            return new GitHubFeedEntry(binding, null, "", null, ex.Message, ex);
+            return new GitHubFeedEntry(binding, null, "", null, GitHubErrors.Describe(ex), ex);
         }
     }
 

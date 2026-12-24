@@ -40,6 +40,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private int _checkSequence;
     private int _searchSequence;
     private bool _scanningManifests;
+    private int _winGetRetries;
     private bool _closed;
     private string? _previewSignature;
     private bool _bindingsChanged;
@@ -111,7 +112,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private void WireEvents()
     {
-        SaveTokenButton.Click += (_, _) => SaveToken();
+        SaveTokenButton.Click += async (_, _) => await SaveTokenAsync();
         ClearTokenButton.Click += (_, _) => ClearToken();
         AppFilterBox.TextChanged += (_, _) =>
         {
@@ -150,10 +151,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private async Task RefreshSuggestionsAsync()
     {
-        (IReadOnlyList<(string AppId, IPackage Package)> rows, Dictionary<string, string> manifestRepositories) =
+        (IReadOnlyList<(string AppId, IPackage Package)> rows, Dictionary<string, string> manifestRepositories, bool listingPending) =
             await LoadWinGetManifestsAsync();
         if (_closed)
             return;
+        SuggestedEmpty.Text = T("No installed app points to a GitHub repository.");
         IReadOnlyList<GitHubSuggestion> suggestions;
         try
         {
@@ -162,26 +164,55 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         catch (Exception ex)
         {
             suggestions = [];
-            SuggestedEmpty.Text = ex.Message;
+            SuggestedEmpty.Text = GitHubErrorText(ex);
         }
         if (_closed)
             return;
         FillSuggestions(suggestions);
-        if (rows.Count > 0 && !_scanningManifests)
-            _ = ScanManifestsAsync(rows, manifestRepositories);
+        if (rows.Count > 0)
+        {
+            SuggestedProgress.IsVisible = false;
+            if (!_scanningManifests)
+                _ = ScanManifestsAsync(rows, manifestRepositories);
+        }
+        else if (listingPending)
+        {
+            // WinGet may still be listing the installed packages right after startup: say so and
+            // look again in a moment instead of leaving the dialog silently without matches.
+            SuggestedProgress.IsVisible = true;
+            SuggestedProgress.Text = T("WinGet has not finished listing installed packages yet. Manifest matches will appear when it does.");
+            if (_winGetRetries < 3)
+            {
+                _winGetRetries++;
+                _ = RetryWinGetListingAsync();
+            }
+        }
+        else
+        {
+            SuggestedProgress.IsVisible = false;
+        }
+    }
+
+    private async Task RetryWinGetListingAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(5));
+        if (_closed || _scanningManifests)
+            return;
+        await RefreshSuggestionsAsync();
     }
 
     // Maps the installed apps to their WinGet packages and reads the manifest links cached so far.
     private async Task<(
         IReadOnlyList<(string AppId, IPackage Package)> Rows,
-        Dictionary<string, string> Repositories)> LoadWinGetManifestsAsync()
+        Dictionary<string, string> Repositories,
+        bool ListingPending)> LoadWinGetManifestsAsync()
     {
         IReadOnlyList<InstalledAppInfo> apps = _apps;
         try
         {
             return await Task.Run(() =>
             {
-                IReadOnlyList<(string AppId, IPackage Package)> rows = WinGetPackagesForApps(apps);
+                IReadOnlyList<(string AppId, IPackage Package)> rows = WinGetPackagesForApps(apps, out bool listingPending);
                 Dictionary<string, string> repositories = new(StringComparer.OrdinalIgnoreCase);
                 if (rows.Count > 0)
                 {
@@ -196,24 +227,34 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                             repositories[appId] = repository;
                     }
                 }
-                return (rows, repositories);
+                return (rows, repositories, listingPending);
             });
         }
         catch (Exception ex)
         {
             Logger.Warn($"Could not read the WinGet manifest links of the installed apps: {ex.Message}");
-            return ([], new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+            return ([], new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), false);
         }
     }
 
     // The WinGet packages behind the installed apps, when WinGet has already listed them.
-    private static IReadOnlyList<(string AppId, IPackage Package)> WinGetPackagesForApps(IReadOnlyList<InstalledAppInfo> apps)
+    private static IReadOnlyList<(string AppId, IPackage Package)> WinGetPackagesForApps(
+        IReadOnlyList<InstalledAppInfo> apps, out bool listingPending)
     {
-        if (apps.Count == 0 || PEInterface.WinGet is not { } winGet || !winGet.IsReady())
+        listingPending = false;
+        if (apps.Count == 0 || PEInterface.WinGet is not { } winGet)
             return [];
+        if (!winGet.IsReady())
+        {
+            listingPending = true;
+            return [];
+        }
         IReadOnlyList<IPackage>? rows = winGet.PeekInstalledRows(TimeSpan.FromSeconds(1));
         if (rows is null || rows.Count == 0)
+        {
+            listingPending = true;
             return [];
+        }
         HashSet<string> known = apps.Select(GitHubDiscovery.AppId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
         List<(string AppId, IPackage Package)> matched = [];
@@ -331,7 +372,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
         catch (Exception ex)
         {
-            statuses = bindings.Select(_ => new GitHubBindingStatus(null, null, false, ex.Message, null)).ToArray();
+            statuses = bindings.Select(_ => new GitHubBindingStatus(null, null, false, GitHubErrorText(ex), null)).ToArray();
         }
         for (int i = 0; i < bindings.Count; i++)
             TrackedList.Children.Add(BuildTrackedRow(bindings[i], statuses[i]));
@@ -616,7 +657,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
     }
 
-    private void SaveToken()
+    private async Task SaveTokenAsync()
     {
         string? token = TokenBox.Text?.Trim();
         if (string.IsNullOrEmpty(token))
@@ -624,13 +665,36 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             TokenStatus.Text = T("Paste a token first.");
             return;
         }
-        GitHubTokenStore.StoreToken(token);
-        TokenBox.Text = "";
-        GitHubClient.ForgetCached();
-        TokenStatus.Text = GitHubTokenStore.GetToken() is null
-            ? T("The token could not be stored.")
-            : T("Token saved in Windows Credential Manager.");
+        SaveTokenButton.IsEnabled = false;
+        TokenStatus.Text = T("Verifying the token...");
+        try
+        {
+            string? login = await Task.Run(() => GitHubClient.ValidateToken(token));
+            if (_closed)
+                return;
+            GitHubTokenStore.StoreToken(token);
+            TokenBox.Text = "";
+            GitHubClient.ForgetCached();
+            if (GitHubTokenStore.GetToken() is null)
+                TokenStatus.Text = T("The token could not be stored.");
+            else if (!string.IsNullOrWhiteSpace(login))
+                TokenStatus.Text = T("Token verified for @{0} and saved in Windows Credential Manager.", login);
+            else
+                TokenStatus.Text = T("Token verified and saved in Windows Credential Manager.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (!_closed)
+                TokenStatus.Text = T("Could not verify the token: {0}", GitHubErrorText(ex));
+        }
+        finally
+        {
+            if (!_closed)
+                SaveTokenButton.IsEnabled = true;
+        }
     }
+
+    private static string GitHubErrorText(Exception exception) => GitHubErrors.Describe(exception);
 
     private void ClearToken()
     {
@@ -707,7 +771,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         catch (Exception ex)
         {
             if (sequence == _checkSequence)
-                CheckStatus.Text = ex.Message;
+                CheckStatus.Text = GitHubErrorText(ex);
         }
         finally
         {
@@ -940,7 +1004,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             {
                 SearchResults.IsVisible = false;
                 SearchResults.Children.Clear();
-                SearchStatus.Text = ex.Message;
+                SearchStatus.Text = GitHubErrorText(ex);
             }
         }
         finally
@@ -1088,7 +1152,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
         catch (Exception ex)
         {
-            CheckStatus.Text = ex.Message;
+            CheckStatus.Text = GitHubErrorText(ex);
         }
         finally
         {

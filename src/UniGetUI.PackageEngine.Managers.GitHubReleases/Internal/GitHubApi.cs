@@ -103,21 +103,39 @@ public sealed class GitHubSearchResults
     public GitHubRepoInfo[] Items { get; set; } = [];
 }
 
+public sealed class GitHubUser
+{
+    [JsonPropertyName("login")]
+    public string? Login { get; set; }
+}
+
 [JsonSourceGenerationOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(GitHubBinding[]))]
 [JsonSerializable(typeof(GitHubWinGetEntry[]))]
 [JsonSerializable(typeof(GitHubRelease[]))]
 [JsonSerializable(typeof(GitHubRepoInfo))]
 [JsonSerializable(typeof(GitHubSearchResults))]
+[JsonSerializable(typeof(GitHubUser))]
 internal partial class GitHubJsonContext : JsonSerializerContext;
 
 public sealed class GitHubNotFoundException(string message) : Exception(message);
 
 public sealed class GitHubAuthenticationException(string message) : Exception(message);
 
-public sealed class GitHubRateLimitException(string message, DateTimeOffset? resetAt) : Exception(message)
+public sealed class GitHubRateLimitException(string message, DateTimeOffset? resetAt, bool authenticated = false) : Exception(message)
 {
     public DateTimeOffset? ResetAt { get; } = resetAt;
+
+    /// <summary>Whether the request that hit the limit carried a token.</summary>
+    public bool Authenticated { get; } = authenticated;
+}
+
+public sealed class GitHubHttpException(int statusCode, string? reason)
+    : Exception($"GitHub answered {statusCode} {reason}.")
+{
+    public int StatusCode { get; } = statusCode;
+
+    public string? Reason { get; } = reason;
 }
 
 /// <summary>
@@ -169,7 +187,7 @@ public static class GitHubClient
 
         try
         {
-            (byte[]? json, string? etag) = Get($"{ApiBase}/repos/{repository}/releases?per_page=30", cached?.ETag);
+            (byte[]? json, string? etag) = Get($"{ApiBase}/repos/{repository}/releases?per_page=100", cached?.ETag);
             if (json is null)
             {
                 DateTimeOffset revalidatedAt = DateTimeOffset.UtcNow;
@@ -223,6 +241,28 @@ public static class GitHubClient
         }
     }
 
+    /// <summary>
+    /// Checks a token against GitHub before it is stored and returns the login it belongs to.
+    /// Throws <see cref="GitHubAuthenticationException"/> when GitHub rejects the token.
+    /// </summary>
+    public static string? ValidateToken(string token)
+    {
+        token = token.Trim();
+        if (token.Length == 0)
+            throw new ArgumentException("The token is empty.", nameof(token));
+        try
+        {
+            (byte[]? json, _) = Get($"{ApiBase}/user", null, tokenOverride: token);
+            if (json is null)
+                return null;
+            return JsonSerializer.Deserialize(json, GitHubJsonContext.Default.GitHubUser)?.Login;
+        }
+        catch (GitHubAuthenticationException)
+        {
+            throw new GitHubAuthenticationException(GitHubErrors.InvalidTokenMessage);
+        }
+    }
+
     /// <summary>Searches public repositories by name, most starred first.</summary>
     public static IReadOnlyList<GitHubRepoInfo> SearchRepositories(string query, int limit = 10)
     {
@@ -235,35 +275,59 @@ public static class GitHubClient
         return results?.Items ?? [];
     }
 
-    /// <summary>Returns the response body, or null when GitHub answered 304 Not Modified.</summary>
-    private static (byte[]? Body, string? ETag) Get(string url, string? etag)
+    // One client and handler for the whole process, so keep-alive connections to api.github.com
+    // are reused instead of opening (and disposing) a handler for every request. Proxy settings
+    // are read when it is first used, like the other shared HTTP clients in the app.
+    private static readonly Lazy<HttpClient> SharedClient = new(() =>
     {
-        using HttpClient client = HandlerFactory is { } factory
-            ? new HttpClient(factory(), disposeHandler: true)
-            : new HttpClient(CoreTools.GenericHttpClientParameters);
-        client.Timeout = RequestTimeout;
-        using HttpRequestMessage request = new(HttpMethod.Get, url);
+        HttpClient client = new(CoreTools.GenericHttpClientParameters, disposeHandler: true)
+        {
+            Timeout = RequestTimeout,
+        };
+        return client;
+    });
+
+    /// <summary>Returns the response body, or null when GitHub answered 304 Not Modified.</summary>
+    private static (byte[]? Body, string? ETag) Get(string url, string? etag, string? tokenOverride = null)
+    {
+        using HttpRequestMessage request = CreateRequest(url, etag, tokenOverride);
+        if (HandlerFactory is { } factory)
+        {
+            using HttpClient testClient = new(factory(), disposeHandler: true) { Timeout = RequestTimeout };
+            return Send(testClient, request, etag);
+        }
+        return Send(SharedClient.Value, request, etag);
+    }
+
+    private static HttpRequestMessage CreateRequest(string url, string? etag, string? tokenOverride)
+    {
+        HttpRequestMessage request = new(HttpMethod.Get, url);
         request.Headers.UserAgent.ParseAdd(CoreData.UserAgentString);
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
         request.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
-        if (GitHubTokenStore.GetToken() is { } token)
+        string? token = tokenOverride ?? GitHubTokenStore.GetToken();
+        if (!string.IsNullOrEmpty(token))
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         if (!string.IsNullOrEmpty(etag))
             request.Headers.IfNoneMatch.ParseAdd(etag);
+        return request;
+    }
 
+    private static (byte[]? Body, string? ETag) Send(HttpClient client, HttpRequestMessage request, string? etag)
+    {
         using HttpResponseMessage response = client.SendAsync(request, HttpCompletionOption.ResponseContentRead).GetAwaiter().GetResult();
         if (response.StatusCode == HttpStatusCode.NotModified)
             return (null, etag);
         if (response.StatusCode == HttpStatusCode.NotFound)
-            throw new GitHubNotFoundException("The GitHub repository was not found. Check the address, and that it is public.");
+            throw new GitHubNotFoundException(GitHubErrors.NotFoundMessage);
         if (response.StatusCode == HttpStatusCode.Unauthorized)
-            throw new GitHubAuthenticationException("GitHub rejected the access token. Update or remove it on the GitHub Releases page.");
+            throw new GitHubAuthenticationException(GitHubErrors.AuthenticationMessage);
         if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests && IsRateLimited(response))
             throw RateLimited(response);
         if (response.StatusCode == HttpStatusCode.Forbidden)
             throw new HttpRequestException("GitHub refused access (403 Forbidden). The repository may be private, or the token in use may not be allowed to read it.");
         if (!response.IsSuccessStatusCode)
-            throw new HttpRequestException($"GitHub answered {(int)response.StatusCode} {response.ReasonPhrase}.");
+            throw new GitHubHttpException((int)response.StatusCode, response.ReasonPhrase);
 
         byte[] body = response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
         string? newETag = response.Headers.ETag?.Tag;
@@ -286,6 +350,6 @@ public static class GitHubClient
         string hint = authenticated
             ? " The token in use is limited; try again later."
             : " Add a GitHub access token on the GitHub Releases page to raise the limit from 60 to 5000 requests per hour.";
-        return new GitHubRateLimitException($"GitHub's API rate limit was reached.{when}{hint}", resetAt);
+        return new GitHubRateLimitException($"GitHub's API rate limit was reached.{when}{hint}", resetAt, authenticated);
     }
 }
