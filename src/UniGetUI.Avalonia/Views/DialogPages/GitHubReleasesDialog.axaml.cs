@@ -1,10 +1,13 @@
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using UniGetUI.Core.Logging;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine;
+using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 using UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
+using UniGetUI.PackageEngine.Managers.WingetManager;
 
 namespace UniGetUI.Avalonia.Views.DialogPages;
 
@@ -31,6 +34,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private bool _fromSuggestion;
     private string? _suggestedRepository;
     private int _checkSequence;
+    private int _searchSequence;
+    private bool _scanningManifests;
     private string? _previewSignature;
     private bool _bindingsChanged;
     private bool _updating;
@@ -69,8 +74,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         ClearTokenButton.Content = T("Remove token");
 
         SuggestedHeading.Text = T("Detected from installed apps");
-        SuggestedHint.Text = T("These installed apps link to a GitHub repository in their own publisher information. Review the address before binding.");
-        SuggestedEmpty.Text = T("No installed app links to a GitHub repository.");
+        SuggestedHint.Text = T("These installed apps point to a GitHub repository in their WinGet manifest or in their own publisher information. Review the address before binding.");
+        SuggestedEmpty.Text = T("No installed app points to a GitHub repository.");
 
         TrackedHeading.Text = T("Tracked repositories");
         TrackedEmpty.Text = T("No repositories are tracked yet. Bind one below.");
@@ -79,6 +84,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         AppFilterBox.Watermark = T("Filter installed apps");
         RepoLabel.Text = T("GitHub repository");
         RepoBox.Watermark = "https://github.com/owner/repo";
+        SearchButton.Content = T("Search GitHub");
         CheckButton.Content = T("Check");
 
         AssetLabel.Text = T("Installer to download");
@@ -102,6 +108,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 FillApps();
         };
         RepoBox.TextChanged += (_, _) => OnRepositoryEdited();
+        SearchButton.Click += async (_, _) => await SearchRepositoriesAsync();
         CheckButton.Click += async (_, _) => await CheckAsync();
         AssetCombo.SelectionChanged += (_, _) => OnAssetChanged();
         PreReleaseCheck.IsCheckedChanged += (_, _) => OnOptionChanged();
@@ -132,10 +139,12 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private async Task RefreshSuggestionsAsync()
     {
+        (IReadOnlyList<(string AppId, IPackage Package)> rows, Dictionary<string, string> manifestRepositories) =
+            await LoadWinGetManifestsAsync();
         IReadOnlyList<GitHubSuggestion> suggestions;
         try
         {
-            suggestions = await Task.Run(GitHubDiscovery.SuggestBindings);
+            suggestions = await Task.Run(() => GitHubDiscovery.SuggestBindings(manifestRepositories));
         }
         catch (Exception ex)
         {
@@ -143,6 +152,124 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             SuggestedEmpty.Text = ex.Message;
         }
         FillSuggestions(suggestions);
+        if (rows.Count > 0 && !_scanningManifests)
+            _ = ScanManifestsAsync(rows, manifestRepositories);
+    }
+
+    // Maps the installed apps to their WinGet packages and reads the manifest links cached so far.
+    private async Task<(
+        IReadOnlyList<(string AppId, IPackage Package)> Rows,
+        Dictionary<string, string> Repositories)> LoadWinGetManifestsAsync()
+    {
+        IReadOnlyList<InstalledAppInfo> apps = _apps;
+        try
+        {
+            return await Task.Run(() =>
+            {
+                IReadOnlyList<(string AppId, IPackage Package)> rows = WinGetPackagesForApps(apps);
+                Dictionary<string, string> repositories = new(StringComparer.OrdinalIgnoreCase);
+                if (rows.Count > 0)
+                {
+                    DateTimeOffset now = DateTimeOffset.UtcNow;
+                    Dictionary<string, GitHubWinGetEntry> cache = GitHubWinGetCache.Load()
+                        .ToDictionary(entry => entry.Id, StringComparer.OrdinalIgnoreCase);
+                    foreach ((string appId, IPackage package) in rows)
+                    {
+                        if (cache.TryGetValue(package.Id, out GitHubWinGetEntry? entry)
+                            && GitHubWinGetCache.IsFresh(entry, now)
+                            && entry.Repository is { Length: > 0 } repository)
+                            repositories[appId] = repository;
+                    }
+                }
+                return (rows, repositories);
+            });
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Could not read the WinGet manifest links of the installed apps: {ex.Message}");
+            return ([], new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        }
+    }
+
+    // The WinGet packages behind the installed apps, when WinGet has already listed them.
+    private static IReadOnlyList<(string AppId, IPackage Package)> WinGetPackagesForApps(IReadOnlyList<InstalledAppInfo> apps)
+    {
+        if (apps.Count == 0 || PEInterface.WinGet is not { } winGet || !winGet.IsReady())
+            return [];
+        IReadOnlyList<IPackage>? rows = winGet.PeekInstalledRows(TimeSpan.FromSeconds(1));
+        if (rows is null || rows.Count == 0)
+            return [];
+        HashSet<string> known = apps.Select(GitHubDiscovery.AppId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        List<(string AppId, IPackage Package)> matched = [];
+        foreach (IPackage row in rows)
+        {
+            if (row.InstalledEntry is not ArpInstalledEntry arp || !IsCatalogId(row.Id))
+                continue;
+            string appId = GitHubDiscovery.AppId(arp.Key, arp.Hive == ArpHive.Machine);
+            if (known.Contains(appId) && seen.Add(appId))
+                matched.Add((appId, row));
+        }
+        return matched;
+    }
+
+    private static bool IsCatalogId(string? id) =>
+        !string.IsNullOrWhiteSpace(id)
+        && !id.StartsWith("ARP\\", StringComparison.OrdinalIgnoreCase)
+        && !id.StartsWith("MSIX\\", StringComparison.OrdinalIgnoreCase)
+        && !id.Contains('…');
+
+    // Reads the manifests WinGet does not know yet, caches the answers and refreshes the list.
+    private async Task ScanManifestsAsync(
+        IReadOnlyList<(string AppId, IPackage Package)> rows,
+        Dictionary<string, string> repositories)
+    {
+        _scanningManifests = true;
+        try
+        {
+            Dictionary<string, GitHubWinGetEntry> cache = await Task.Run(() =>
+                GitHubWinGetCache.Load().ToDictionary(entry => entry.Id, StringComparer.OrdinalIgnoreCase));
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            List<(string AppId, IPackage Package)> stale = rows
+                .Where(row => !cache.TryGetValue(row.Package.Id, out GitHubWinGetEntry? entry)
+                    || !GitHubWinGetCache.IsFresh(entry, now))
+                .ToList();
+            if (stale.Count == 0)
+                return;
+            SuggestedProgress.IsVisible = true;
+            SuggestedProgress.Text = T("Reading WinGet manifests for GitHub links ({0} apps)...", stale.Count);
+            IReadOnlyDictionary<string, IReadOnlyList<string>> urls = await Task.Run(() =>
+                WinGet.TryGetInstallerUrls(stale.Select(row => row.Package).ToArray()));
+            DateTimeOffset checkedAt = DateTimeOffset.UtcNow;
+            foreach ((string appId, IPackage package) in stale)
+            {
+                string? repository = urls.TryGetValue(package.Id, out IReadOnlyList<string>? installerUrls)
+                    ? GitHubDiscovery.FindRepository(installerUrls)
+                    : null;
+                cache[package.Id] = new GitHubWinGetEntry
+                {
+                    Id = package.Id,
+                    Repository = repository,
+                    CheckedAt = checkedAt.ToString("O"),
+                };
+                if (repository is not null)
+                    repositories[appId] = repository;
+                else
+                    repositories.Remove(appId);
+            }
+            await Task.Run(() => GitHubWinGetCache.Save(cache.Values));
+            IReadOnlyList<GitHubSuggestion> suggestions = await Task.Run(() => GitHubDiscovery.SuggestBindings(repositories));
+            FillSuggestions(suggestions);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Could not scan the WinGet manifests for GitHub links: {ex.Message}");
+        }
+        finally
+        {
+            _scanningManifests = false;
+            SuggestedProgress.IsVisible = false;
+        }
     }
 
     private async Task RefreshTrackedAsync()
@@ -249,9 +376,12 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 await CheckAsync();
             };
             Grid row = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+            string label = $"{captured.App.DisplayName} — {captured.Repository}";
+            if (captured.Source == GitHubDiscovery.WinGetSource)
+                label += " · " + T("WinGet manifest");
             row.Children.Add(new TextBlock
             {
-                Text = $"{captured.App.DisplayName} — {captured.Repository}",
+                Text = label,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextWrapping = TextWrapping.Wrap,
                 FontSize = 13,
@@ -359,6 +489,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             _updating = false;
         }
         InvalidatePreview();
+        ClearSearch();
         FormHeading.Text = T("Edit binding");
         SaveBindingButton.Content = T("Save changes");
     }
@@ -394,6 +525,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
         AppCombo.SelectedIndex = -1;
         PreviewPanel.IsVisible = false;
+        ClearSearch();
         CheckStatus.Text = "";
         FormHeading.Text = T("Bind a repository to an installed app");
         SaveBindingButton.Content = T("Save binding");
@@ -734,6 +866,92 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 ? T("The selected rule matches no asset in this release. Pick another one or check again.")
                 : T("No asset is selected yet. Pick one above.")
             : T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size));
+    }
+
+    private async Task SearchRepositoriesAsync()
+    {
+        InstalledAppInfo? app = SelectedApp();
+        string query = app?.DisplayName ?? AppFilterBox.Text?.Trim() ?? "";
+        if (query.Length == 0)
+        {
+            SearchStatus.Text = T("Choose an installed app first, or type part of its name in the filter box.");
+            return;
+        }
+        int sequence = ++_searchSequence;
+        SearchButton.IsEnabled = false;
+        SearchResults.IsVisible = false;
+        SearchResults.Children.Clear();
+        SearchStatus.Text = T("Searching GitHub for {0}...", query);
+        try
+        {
+            IReadOnlyList<GitHubRepoCandidate> results = await Task.Run(() => GitHubDiscovery.SearchRepositories(query));
+            if (sequence != _searchSequence)
+                return;
+            FillSearchResults(results, query);
+        }
+        catch (Exception ex)
+        {
+            if (sequence == _searchSequence)
+            {
+                SearchResults.IsVisible = false;
+                SearchResults.Children.Clear();
+                SearchStatus.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            if (sequence == _searchSequence)
+                SearchButton.IsEnabled = true;
+        }
+    }
+
+    private void FillSearchResults(IReadOnlyList<GitHubRepoCandidate> results, string query)
+    {
+        SearchResults.Children.Clear();
+        SearchResults.IsVisible = results.Count > 0;
+        SearchStatus.Text = results.Count == 0
+            ? T("No GitHub repositories matched \"{0}\".", query)
+            : T("Pick the repository of this app among the {0} results.", results.Count);
+        foreach (GitHubRepoCandidate candidate in results)
+        {
+            GitHubRepoCandidate captured = candidate;
+            Button use = new() { Content = T("Use"), Classes = { "secondary-action" }, MinWidth = 70, VerticalAlignment = VerticalAlignment.Center };
+            use.Click += async (_, _) =>
+            {
+                _fromSuggestion = false;
+                _suggestedRepository = null;
+                SearchResults.IsVisible = false;
+                SearchResults.Children.Clear();
+                SearchStatus.Text = "";
+                RepoBox.Text = "https://github.com/" + captured.FullName;
+                await CheckAsync();
+            };
+            StackPanel text = new() { Spacing = 1 };
+            string stars = $"★ {captured.Stars}";
+            string summary = captured.Description is { Length: > 0 } description ? $"{stars} · {description}" : stars;
+            text.Children.Add(new TextBlock { Text = captured.FullName, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
+            text.Children.Add(new TextBlock
+            {
+                Text = summary,
+                FontSize = 12,
+                Opacity = 0.75,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            Grid row = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+            row.Children.Add(text);
+            Grid.SetColumn(use, 1);
+            row.Children.Add(use);
+            SearchResults.Children.Add(row);
+        }
+    }
+
+    private void ClearSearch()
+    {
+        _searchSequence++;
+        SearchButton.IsEnabled = true;
+        SearchResults.Children.Clear();
+        SearchResults.IsVisible = false;
+        SearchStatus.Text = "";
     }
 
     private async Task SaveAsync()

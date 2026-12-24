@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
@@ -790,6 +791,69 @@ internal sealed class PingetPackageDetailsProvider : IPingetPackageDetailsProvid
             return urls;
 
         return TryGetInstallerUrlsCore(package, null, requireExactVersion: false, showPackage);
+    }
+
+    /// <summary>
+    /// Reads the installer URLs of many packages from the local WinGet source index. Opening the
+    /// index is cheap, but each query expands a manifest, so a handful of workers share the work
+    /// with one repository each. Packages whose manifest cannot be read are left out.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, IReadOnlyList<string>> TryGetInstallerUrlsForPackages(
+        IReadOnlyList<IPackage> packages
+    )
+    {
+        Dictionary<string, IReadOnlyList<string>> urlsByPackage = new(StringComparer.OrdinalIgnoreCase);
+        if (packages.Count == 0)
+            return urlsByPackage;
+
+        const int maxWorkers = 4;
+        int workerCount = Math.Min(maxWorkers, packages.Count);
+        ConcurrentQueue<IPackage> queue = new(packages);
+        Task[] workers = new Task[workerCount];
+        for (int i = 0; i < workerCount; i++)
+        {
+            workers[i] = Task.Run(() =>
+            {
+                try
+                {
+                    using Repository repository = OpenRepository();
+                    while (queue.TryDequeue(out IPackage? package))
+                    {
+                        try
+                        {
+                            PackageQuery query = CreateQuery(package) with
+                            {
+                                InstallScope = null,
+                                InstallerArchitecture = null,
+                            };
+                            ShowResult result = repository.ShowFirstMatchAcrossSources(query);
+                            string[] urls = result
+                                .Manifest.Installers.Select(installer => installer.Url)
+                                .Where(url => !string.IsNullOrWhiteSpace(url))
+                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                .ToArray()!;
+                            if (urls.Length > 0)
+                            {
+                                lock (urlsByPackage)
+                                    urlsByPackage[package.Id] = urls;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Debug(
+                                $"Could not read the WinGet manifest of {package.Id}: {ex.Message}"
+                            );
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"Could not open the local WinGet source index: {ex.Message}");
+                }
+            });
+        }
+        Task.WaitAll(workers);
+        return urlsByPackage;
     }
 
     internal static string? TrimTrailingZeroSegments(string version)

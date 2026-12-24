@@ -105,6 +105,7 @@ public sealed class GitHubSearchResults
 
 [JsonSourceGenerationOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(GitHubBinding[]))]
+[JsonSerializable(typeof(GitHubWinGetEntry[]))]
 [JsonSerializable(typeof(GitHubRelease[]))]
 [JsonSerializable(typeof(GitHubRepoInfo))]
 [JsonSerializable(typeof(GitHubSearchResults))]

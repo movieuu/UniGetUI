@@ -18,8 +18,8 @@ public sealed record InstalledAppInfo(
     string? InfoUrl,
     string? UpdateUrl);
 
-/// <summary>An installed app whose own publisher information points at a GitHub repository.</summary>
-public sealed record GitHubSuggestion(InstalledAppInfo App, string Repository);
+/// <summary>An installed app whose WinGet manifest or publisher information points at a GitHub repository.</summary>
+public sealed record GitHubSuggestion(InstalledAppInfo App, string Repository, string Source = GitHubDiscovery.PublisherSource);
 
 /// <summary>A repository returned by a GitHub search, shown as a candidate to bind.</summary>
 public sealed record GitHubRepoCandidate(
@@ -33,12 +33,25 @@ public sealed record GitHubRepoCandidate(
 
 /// <summary>
 /// Finds the GitHub repositories of the apps installed on this computer. The automatic
-/// suggestions only use links the app itself registered in Apps and Features, so they do not
-/// guess; a name search against GitHub is offered as a manual step.
+/// suggestions only use links the app itself registered in Apps and Features or that its WinGet
+/// manifest declares as installer URL, so they do not guess; a name search against GitHub is
+/// offered as a manual step.
 /// </summary>
 public static class GitHubDiscovery
 {
     private const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+
+    /// <summary>The suggestion came from a github.com link in the app's own publisher information.</summary>
+    public const string PublisherSource = "publisher";
+
+    /// <summary>The suggestion came from the installer URL of the app's WinGet manifest.</summary>
+    public const string WinGetSource = "winget";
+
+    /// <summary>Identifies an installed app by its uninstall key within its scope.</summary>
+    public static string AppId(InstalledAppInfo app) => AppId(app.Key, app.PerMachine);
+
+    public static string AppId(string key, bool perMachine) =>
+        $"{(perMachine ? "machine" : "user")}|{key.ToLowerInvariant()}";
 
     public static IReadOnlyList<InstalledAppInfo> ListInstalledApps()
     {
@@ -62,10 +75,12 @@ public static class GitHubDiscovery
     }
 
     /// <summary>
-    /// Installed apps that are not bound yet and whose publisher registered a github.com link
-    /// (URLInfoAbout / URLUpdateInfo) in Apps and Features.
+    /// Installed apps that are not bound yet and whose WinGet manifest or publisher information
+    /// points at a github.com repository. The manifest's installer URL comes first: it names the
+    /// repository the package actually ships from, which is more specific than a homepage link.
     /// </summary>
-    public static IReadOnlyList<GitHubSuggestion> SuggestBindings()
+    public static IReadOnlyList<GitHubSuggestion> SuggestBindings(
+        IReadOnlyDictionary<string, string>? manifestRepositories = null)
     {
         IReadOnlyList<GitHubBinding> existing = GitHubBindingStore.Load();
         HashSet<string> boundRepositories = existing
@@ -88,17 +103,37 @@ public static class GitHubDiscovery
             string key = app.Key.ToLowerInvariant();
             if (boundKeysAnyScope.Contains(key) || boundApps.Contains((key, app.PerMachine)))
                 continue;
+            if (manifestRepositories is not null
+                && manifestRepositories.TryGetValue(AppId(app), out string? manifestRepository)
+                && GitHubBinding.TryParseRepository(manifestRepository, out string manifestRepo))
+            {
+                if (boundRepositories.Contains(manifestRepo.ToLowerInvariant()))
+                    continue;
+                suggestions.Add(new GitHubSuggestion(app, manifestRepo, WinGetSource));
+                continue;
+            }
             foreach (string? url in new[] { app.InfoUrl, app.UpdateUrl })
             {
                 if (!TryExtractRepository(url, out string repository))
                     continue;
                 if (boundRepositories.Contains(repository.ToLowerInvariant()))
                     break;
-                suggestions.Add(new GitHubSuggestion(app, repository));
+                suggestions.Add(new GitHubSuggestion(app, repository, PublisherSource));
                 break;
             }
         }
         return suggestions;
+    }
+
+    /// <summary>The first GitHub repository named by any of the given URLs, or null.</summary>
+    public static string? FindRepository(IEnumerable<string?> urls)
+    {
+        foreach (string? url in urls)
+        {
+            if (TryExtractRepository(url, out string repository))
+                return repository;
+        }
+        return null;
     }
 
     public static bool TryExtractRepository(string? url, out string repository)

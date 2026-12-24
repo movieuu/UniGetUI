@@ -324,6 +324,18 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
             return PingetPackageDetailsProvider.TryGetInstallerUrls(package, version);
         }
 
+        /// <summary>
+        /// The installer URLs of several WinGet packages at once, keyed by package id. The local
+        /// WinGet index is opened once and shared by a few workers, so a scan across the installed
+        /// apps costs seconds instead of opening the index for every package.
+        /// </summary>
+        public static IReadOnlyDictionary<string, IReadOnlyList<string>> TryGetInstallerUrls(
+            IReadOnlyList<UniGetUI.PackageEngine.Interfaces.IPackage> packages
+        )
+        {
+            return PingetPackageDetailsProvider.TryGetInstallerUrlsForPackages(packages);
+        }
+
         public bool ReportedUpdateNotApplicable(
             IReadOnlyList<string> processOutput,
             int returnCode

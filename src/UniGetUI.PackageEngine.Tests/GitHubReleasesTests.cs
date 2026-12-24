@@ -35,6 +35,7 @@ public sealed class GitHubReleasesTests : IDisposable
     {
         GitHubBindingStore.TestPathOverride = null;
         InstallReceipts.TestPathOverride = null;
+        GitHubWinGetCache.TestPathOverride = null;
         GitHubBindingStore.Reload();
         GitHubClient.HandlerFactory = null;
         GitHubClient.ForgetCached();
@@ -461,6 +462,81 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Equal("owner/repo", repository);
         Assert.False(GitHubDiscovery.TryExtractRepository("https://example.com/owner/repo", out _));
         Assert.False(GitHubDiscovery.TryExtractRepository(null, out _));
+        Assert.Equal("ip7z/7zip", GitHubDiscovery.FindRepository(
+            ["https://download.example/7z.exe", "https://github.com/ip7z/7zip/releases/download/26.06/7z2606.exe"]));
+        Assert.Null(GitHubDiscovery.FindRepository(["https://example.com/setup.exe", null]));
+    }
+
+    [Fact]
+    public void SuggestsRepositoriesFromWinGetManifests()
+    {
+        ArpEntries.Source = () => [Entry("Tool_is1", "Tool", "1.0")];
+        string appId = GitHubDiscovery.AppId("Tool_is1", false);
+        Assert.Equal("user|tool_is1", appId);
+
+        IReadOnlyList<GitHubSuggestion> suggestions = GitHubDiscovery.SuggestBindings(
+            new Dictionary<string, string> { [appId] = "https://github.com/owner/tool/releases/download/v1.0.0/Tool-Setup.exe" });
+        GitHubSuggestion suggestion = Assert.Single(suggestions);
+        Assert.Equal("owner/tool", suggestion.Repository);
+        Assert.Equal(GitHubDiscovery.WinGetSource, suggestion.Source);
+        Assert.Equal("Tool", suggestion.App.DisplayName);
+
+        // A repository that is already bound is not suggested again.
+        GitHubBindingStore.Upsert(Binding(b => b.Repository = "owner/tool"));
+        Assert.Empty(GitHubDiscovery.SuggestBindings(new Dictionary<string, string> { [appId] = "owner/tool" }));
+
+        // Without a manifest link the app yields no suggestion: it registered no publisher link.
+        GitHubBindingStore.Remove("owner/tool");
+        Assert.Empty(GitHubDiscovery.SuggestBindings());
+    }
+
+    [Fact]
+    public void CachesWinGetManifestLinksUntilTheyExpire()
+    {
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        try
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            GitHubWinGetCache.Save(
+            [
+                new GitHubWinGetEntry { Id = "Owner.Tool", Repository = "owner/tool", CheckedAt = now.ToString("O") },
+                new GitHubWinGetEntry { Id = "Owner.Other", Repository = null, CheckedAt = now.ToString("O") },
+            ]);
+            IReadOnlyList<GitHubWinGetEntry> loaded = GitHubWinGetCache.Load();
+            Assert.Equal(2, loaded.Count);
+            GitHubWinGetEntry tool = loaded.Single(entry => entry.Id == "Owner.Tool");
+            Assert.Equal("owner/tool", tool.Repository);
+            Assert.True(GitHubWinGetCache.IsFresh(tool, now));
+            Assert.False(GitHubWinGetCache.IsFresh(tool, now + GitHubWinGetCache.Lifetime + TimeSpan.FromMinutes(1)));
+            Assert.Null(loaded.Single(entry => entry.Id == "Owner.Other").Repository);
+        }
+        finally
+        {
+            GitHubWinGetCache.TestPathOverride = null;
+        }
+    }
+
+    [Fact]
+    public void SearchesRepositoriesByName()
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                """{"items":[{"full_name":"owner/tool","description":"A tool","stargazers_count":42,"html_url":"https://github.com/owner/tool","pushed_at":"2026-01-02T03:04:05Z","owner":{"login":"owner","avatar_url":"https://avatars/owner"}}]}""",
+                Encoding.UTF8, "application/json"),
+        });
+        GitHubClient.HandlerFactory = () => handler;
+
+        GitHubRepoCandidate candidate = Assert.Single(GitHubDiscovery.SearchRepositories("Tool Name"));
+        Assert.Equal("owner/tool", candidate.FullName);
+        Assert.Equal("A tool", candidate.Description);
+        Assert.Equal(42, candidate.Stars);
+        Assert.Equal("owner", candidate.Owner);
+        Assert.Equal("https://github.com/owner/tool", candidate.HtmlUrl);
+        string searchUrl = handler.Requests[0].RequestUri!.OriginalString;
+        Assert.Contains("q=" + Uri.EscapeDataString("\"Tool Name\" in:name"), searchUrl);
+        Assert.Contains("sort=stars", searchUrl);
+        Assert.Empty(GitHubDiscovery.SearchRepositories("  "));
     }
 
     [Fact]

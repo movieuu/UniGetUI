@@ -34,6 +34,7 @@
                 <StackPanel Spacing="6">
                     <TextBlock x:Name="SuggestedHeading" FontWeight="SemiBold"/>
                     <TextBlock x:Name="SuggestedHint" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                    <TextBlock x:Name="SuggestedProgress" TextWrapping="Wrap" FontSize="12" Opacity="0.7" IsVisible="False"/>
                     <TextBlock x:Name="SuggestedEmpty" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
                     <StackPanel x:Name="SuggestedList" Spacing="4"/>
                 </StackPanel>
@@ -54,6 +55,13 @@
                         <ComboBox x:Name="AppCombo" HorizontalAlignment="Stretch" MinHeight="32"/>
                         <TextBlock x:Name="RepoLabel" FontSize="12" Opacity="0.75" Margin="0,4,0,0"/>
                         <TextBox x:Name="RepoBox" MinHeight="32"/>
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                            <Button x:Name="SearchButton" Grid.Column="0" Classes="secondary-action" MinWidth="130" Height="32"
+                                    HorizontalContentAlignment="Center"/>
+                            <TextBlock x:Name="SearchStatus" Grid.Column="1" VerticalAlignment="Center"
+                                       TextWrapping="Wrap" FontSize="12" Opacity="0.8"/>
+                        </Grid>
+                        <StackPanel x:Name="SearchResults" Spacing="4" IsVisible="False"/>
                         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
                             <Button x:Name="CheckButton" Grid.Column="0" Classes="accent" MinWidth="110" Height="32"
                                     HorizontalContentAlignment="Center"/>
