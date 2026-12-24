@@ -46,6 +46,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private bool _bindingsChanged;
     private bool _updating;
     private bool _loadedOnce;
+    private bool _bindingSelected;
+    private bool _updatingBulk;
+    private readonly List<SuggestionRow> _suggestionRows = [];
+
+    private sealed record SuggestionRow(GitHubSuggestion Suggestion, CheckBox Check, Button Bind);
 
     /// <summary>Whether a binding was added, edited or removed while the dialog was open.</summary>
     public bool BindingsChanged => _bindingsChanged;
@@ -88,6 +93,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         SuggestedHeading.Text = T("Detected from installed apps");
         SuggestedHint.Text = T("These installed apps point to a GitHub repository in their WinGet manifest or in their own publisher information. Review the address before binding.");
         SuggestedEmpty.Text = T("No installed app points to a GitHub repository.");
+        SelectAllCheck.Content = T("Select all");
 
         TrackedHeading.Text = T("Tracked repositories");
         TrackedEmpty.Text = T("No repositories are tracked yet. Bind one below.");
@@ -120,6 +126,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 FillApps();
         };
         RepoBox.TextChanged += (_, _) => OnRepositoryEdited();
+        SelectAllCheck.IsCheckedChanged += (_, _) => OnSelectAllChanged();
+        BindSelectedButton.Click += async (_, _) => await BindSelectedAsync();
         SearchButton.Click += async (_, _) => await SearchRepositoriesAsync();
         CheckButton.Click += async (_, _) => await CheckAsync();
         AssetCombo.SelectionChanged += (_, _) => OnAssetChanged();
@@ -288,6 +296,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         Dictionary<string, string> repositories)
     {
         _scanningManifests = true;
+        if (!_closed)
+            UpdateBulkBar();
         await ScanGate.WaitAsync();
         try
         {
@@ -357,7 +367,10 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         {
             _scanningManifests = false;
             if (!_closed)
+            {
                 SuggestedProgress.IsVisible = false;
+                UpdateBulkBar();
+            }
             ScanGate.Release();
         }
     }
@@ -451,34 +464,185 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private void FillSuggestions(IReadOnlyList<GitHubSuggestion> suggestions)
     {
+        _suggestionRows.Clear();
         SuggestedList.Children.Clear();
         SuggestedEmpty.IsVisible = suggestions.Count == 0;
-        foreach (GitHubSuggestion suggestion in suggestions)
+        _updatingBulk = true;
+        try
         {
-            GitHubSuggestion captured = suggestion;
-            Button bind = new() { Content = T("Bind"), Classes = { "secondary-action" }, MinWidth = 80, VerticalAlignment = VerticalAlignment.Center };
-            bind.Click += async (_, _) =>
+            foreach (GitHubSuggestion suggestion in suggestions)
             {
-                _fromSuggestion = true;
-                _suggestedRepository = captured.Repository;
-                SelectApp(captured.App);
-                RepoBox.Text = "https://github.com/" + captured.Repository;
-                await CheckAsync();
-            };
-            Grid row = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
-            string label = $"{captured.App.DisplayName} — {captured.Repository}";
-            if (captured.Source == GitHubDiscovery.WinGetSource)
-                label += " · " + T("WinGet manifest");
-            row.Children.Add(new TextBlock
+                GitHubSuggestion captured = suggestion;
+                CheckBox check = new()
+                {
+                    IsChecked = true,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsEnabled = !_bindingSelected,
+                };
+                check.IsCheckedChanged += (_, _) => OnSuggestionCheckChanged();
+                Button bind = new()
+                {
+                    Content = T("Bind"),
+                    Classes = { "secondary-action" },
+                    MinWidth = 80,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsEnabled = !_bindingSelected,
+                };
+                bind.Click += async (_, _) =>
+                {
+                    _fromSuggestion = true;
+                    _suggestedRepository = captured.Repository;
+                    SelectApp(captured.App);
+                    RepoBox.Text = "https://github.com/" + captured.Repository;
+                    await CheckAsync();
+                };
+                Grid row = new() { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8 };
+                row.Children.Add(check);
+                string label = $"{captured.App.DisplayName} — {captured.Repository}";
+                if (captured.Source == GitHubDiscovery.WinGetSource)
+                    label += " · " + T("WinGet manifest");
+                TextBlock text = new()
+                {
+                    Text = label,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 13,
+                };
+                Grid.SetColumn(text, 1);
+                row.Children.Add(text);
+                Grid.SetColumn(bind, 2);
+                row.Children.Add(bind);
+                SuggestedList.Children.Add(row);
+                _suggestionRows.Add(new SuggestionRow(captured, check, bind));
+            }
+            SelectAllCheck.IsChecked = suggestions.Count > 0;
+        }
+        finally
+        {
+            _updatingBulk = false;
+        }
+        UpdateBulkBar();
+    }
+
+    private void OnSelectAllChanged()
+    {
+        if (_updatingBulk)
+            return;
+        bool select = SelectAllCheck.IsChecked == true;
+        _updatingBulk = true;
+        try
+        {
+            foreach (SuggestionRow row in _suggestionRows)
+                row.Check.IsChecked = select;
+        }
+        finally
+        {
+            _updatingBulk = false;
+        }
+        UpdateBulkBar();
+    }
+
+    private void OnSuggestionCheckChanged()
+    {
+        if (_updatingBulk)
+            return;
+        _updatingBulk = true;
+        try
+        {
+            SelectAllCheck.IsChecked = _suggestionRows.Count > 0
+                && _suggestionRows.All(row => row.Check.IsChecked == true);
+        }
+        finally
+        {
+            _updatingBulk = false;
+        }
+        UpdateBulkBar();
+    }
+
+    private void UpdateBulkBar()
+    {
+        int count = _suggestionRows.Count(row => row.Check.IsChecked == true);
+        bool busy = _bindingSelected || _scanningManifests;
+        BulkBar.IsVisible = _suggestionRows.Count > 0;
+        BindSelectedButton.Content = T("Bind selected ({0})", count);
+        BindSelectedButton.IsEnabled = count > 0 && !busy;
+        SelectAllCheck.IsEnabled = !busy;
+    }
+
+    // Binds every checked suggestion at once: each repository is checked the same way the
+    // single-binding form checks it, and only repositories that resolve to an installer are saved.
+    private async Task BindSelectedAsync()
+    {
+        if (_bindingSelected || Manager is null)
+            return;
+        List<GitHubSuggestion> selected = _suggestionRows
+            .Where(row => row.Check.IsChecked == true)
+            .Select(row => row.Suggestion)
+            .ToList();
+        if (selected.Count == 0)
+            return;
+        _bindingSelected = true;
+        GitHubReleases manager = Manager;
+        bool includePrerelease = PreReleaseCheck.IsChecked == true;
+        bool allowUnsigned = UnsignedCheck.IsChecked == true;
+        BulkStatus.IsVisible = true;
+        BulkStatus.Text = T("Checking and binding {0} repositories...", selected.Count);
+        SetSuggestionRowsEnabled(false);
+        UpdateBulkBar();
+        try
+        {
+            IProgress<(int Done, int Total)> progress = new Progress<(int Done, int Total)>(p =>
             {
-                Text = label,
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 13,
+                if (!_closed && _bindingSelected)
+                    BulkStatus.Text = T("Checking and binding {0} repositories ({1}/{2})...", p.Total, p.Done, p.Total);
             });
-            Grid.SetColumn(bind, 1);
-            row.Children.Add(bind);
-            SuggestedList.Children.Add(row);
+            GitHubBulkOutcome outcome = await Task.Run(() => GitHubBulkBinder.Bind(
+                selected,
+                includePrerelease,
+                allowUnsigned,
+                draft => manager.Preview(draft, forceRefresh: false),
+                draft => GitHubBindingStore.Upsert(draft),
+                (done, total) => progress.Report((done, total)),
+                () => _closed));
+            if (_closed)
+                return;
+            if (outcome.Bound > 0)
+            {
+                _bindingsChanged = true;
+                manager.NotifyBindingsChanged();
+            }
+            BulkStatus.Text = outcome.Failures.Count == 0
+                ? T("Bound {0} repositories.", outcome.Bound)
+                : T("Bound {0} repositories. {1} could not be bound: {2}",
+                    outcome.Bound,
+                    outcome.Failures.Count,
+                    string.Join("; ", outcome.Failures.Select(failure =>
+                        $"{failure.App.DisplayName} ({failure.Repository}): {failure.Reason}")));
+            await RefreshTrackedAsync();
+            await RefreshSuggestionsAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_closed)
+                BulkStatus.Text = GitHubErrorText(ex);
+        }
+        finally
+        {
+            _bindingSelected = false;
+            if (!_closed)
+            {
+                SetSuggestionRowsEnabled(true);
+                UpdateBulkBar();
+            }
+        }
+    }
+
+    private void SetSuggestionRowsEnabled(bool enabled)
+    {
+        foreach (SuggestionRow row in _suggestionRows)
+        {
+            row.Check.IsEnabled = enabled;
+            row.Bind.IsEnabled = enabled;
         }
     }
 

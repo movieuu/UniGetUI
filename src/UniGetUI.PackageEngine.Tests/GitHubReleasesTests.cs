@@ -724,6 +724,146 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Throws<TaskCanceledException>(() => GitHubClient.ValidateToken("good-token"));
     }
 
+    private static GitHubSuggestion Suggestion(
+        string key, string name, string repository, bool perMachine = false, string source = GitHubDiscovery.WinGetSource) =>
+        new(new InstalledAppInfo(key, perMachine, name, "1.0", "Vendor", null, null, null), repository, source);
+
+    private static GitHubBindingPreview SuccessfulPreview(string repository, string assetName = "Tool-Setup-2.0.0.exe") =>
+        new(true, repository, null, "2.0.0", "v2.0.0", null, null, null, null, false,
+            new ReleaseAsset(assetName, new Uri($"https://github.com/{repository}/releases/download/v2.0.0/{assetName}"), null, 1000),
+            null, [], [], null);
+
+    [Fact]
+    public void BindsSelectedSuggestionsAndReportsFailures()
+    {
+        IReadOnlyList<GitHubSuggestion> suggestions =
+        [
+            Suggestion("A_is1", "Alpha", "owner/alpha"),
+            Suggestion("B_is1", "Beta", "owner/beta"),
+            Suggestion("C_is1", "Gamma", "owner/alpha"),
+        ];
+        List<GitHubBinding> saved = [];
+        List<(int Done, int Total)> progress = [];
+        GitHubBulkOutcome outcome = GitHubBulkBinder.Bind(
+            suggestions,
+            includePrerelease: false,
+            allowUnsigned: true,
+            preview: draft => draft.Repository == "owner/beta"
+                ? new GitHubBindingPreview(false, "owner/beta", null, null, null, null, null, null, null, false,
+                    null, null, [], [], "Repository not found.")
+                : SuccessfulPreview(draft.Repository),
+            save: saved.Add,
+            progress: (done, total) => progress.Add((done, total)));
+
+        Assert.Equal(1, outcome.Bound);
+        GitHubBinding draft = Assert.Single(saved);
+        Assert.Equal("owner/alpha", draft.Repository);
+        Assert.Equal("Alpha", draft.Name);
+        Assert.Equal("A_is1", draft.UninstallKey);
+        Assert.False(draft.UninstallPerMachine);
+        Assert.Equal("user", draft.Scope);
+        Assert.Equal("stable", draft.Channel);
+        Assert.True(draft.AllowUnsigned);
+        Assert.True(draft.AutoMatched);
+        Assert.Null(draft.AssetPattern);
+        Assert.False(string.IsNullOrWhiteSpace(draft.AddedAt));
+
+        Assert.Equal(2, outcome.Failures.Count);
+        GitHubBulkFailure beta = outcome.Failures.Single(failure => failure.Repository == "owner/beta");
+        Assert.Equal("Beta", beta.App.DisplayName);
+        Assert.Equal("Repository not found.", beta.Reason);
+        GitHubBulkFailure duplicate = outcome.Failures.Single(failure => failure.App.DisplayName == "Gamma");
+        Assert.Equal("owner/alpha", duplicate.Repository);
+        Assert.Equal(CoreTools.Translate("This repository is already bound to another app."), duplicate.Reason);
+        Assert.Equal(new[] { (1, 3), (2, 3), (3, 3) }, progress);
+    }
+
+    [Fact]
+    public void BulkDraftHonoursChannelAndScopeOptions()
+    {
+        GitHubBinding preRelease = GitHubBulkBinder.DraftFor(
+            Suggestion("{MACHINE}", "Machine Tool", "owner/machine", perMachine: true, source: GitHubDiscovery.PublisherSource),
+            includePrerelease: true,
+            allowUnsigned: false);
+        Assert.Equal("pre-release", preRelease.Channel);
+        Assert.False(preRelease.AllowUnsigned);
+        Assert.Equal("machine", preRelease.Scope);
+        Assert.True(preRelease.UninstallPerMachine);
+        Assert.True(preRelease.AutoMatched);
+        Assert.Equal("owner/machine", preRelease.Repository);
+    }
+
+    [Fact]
+    public void BulkBindRecordsTimeoutsAndStopsWhenCancelled()
+    {
+        IReadOnlyList<GitHubSuggestion> suggestions =
+        [
+            Suggestion("A_is1", "Alpha", "owner/alpha"),
+            Suggestion("B_is1", "Beta", "owner/beta"),
+        ];
+        GitHubBulkOutcome timedOut = GitHubBulkBinder.Bind(
+            suggestions,
+            includePrerelease: false,
+            allowUnsigned: false,
+            preview: _ => throw SimulatedTimeout(),
+            save: _ => { });
+        Assert.Equal(0, timedOut.Bound);
+        Assert.Equal(2, timedOut.Failures.Count);
+        Assert.All(timedOut.Failures, failure => Assert.Equal(GitHubErrors.Describe(SimulatedTimeout()), failure.Reason));
+
+        List<GitHubBinding> saved = [];
+        int checks = 0;
+        GitHubBulkOutcome cancelled = GitHubBulkBinder.Bind(
+            suggestions,
+            includePrerelease: false,
+            allowUnsigned: false,
+            preview: draft => SuccessfulPreview(draft.Repository),
+            save: saved.Add,
+            cancelled: () => checks++ > 0);
+        Assert.Equal(1, cancelled.Bound);
+        Assert.Empty(cancelled.Failures);
+        Assert.Equal("owner/alpha", Assert.Single(saved).Repository);
+    }
+
+    [Fact]
+    public void BulkBindUsesTheRealPreviewAndReportsMissingRepositories()
+    {
+        GitHubClient.ForgetCached();
+        GitHubClient.HandlerFactory = () => new StubHandler(request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            if (url.Contains("/repos/owner/missing", StringComparison.Ordinal))
+                return StatusResponse(HttpStatusCode.NotFound);
+            if (url.Contains("/releases", StringComparison.Ordinal))
+                return JsonResponse([Release("v2.0.0", assets: ["Tool-x64.exe"])]);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"full_name":"owner/ok","default_branch":"main"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        List<GitHubBinding> saved = [];
+        GitHubBulkOutcome outcome = GitHubBulkBinder.Bind(
+            [
+                Suggestion("{OK}", "Tool", "owner/ok"),
+                Suggestion("{MISSING}", "Missing", "owner/missing"),
+            ],
+            includePrerelease: false,
+            allowUnsigned: false,
+            preview: draft => manager.Preview(draft, forceRefresh: false),
+            save: saved.Add);
+
+        Assert.Equal(1, outcome.Bound);
+        GitHubBinding draft = Assert.Single(saved);
+        Assert.Equal("owner/ok", draft.Repository);
+        Assert.Equal("{OK}", draft.UninstallKey);
+        GitHubBulkFailure failure = Assert.Single(outcome.Failures);
+        Assert.Equal("owner/missing", failure.Repository);
+        Assert.Equal(GitHubErrors.Describe(new GitHubNotFoundException(GitHubErrors.NotFoundMessage)), failure.Reason);
+    }
+
     [Fact]
     public void MergesWinGetManifestLinksWithoutDroppingOtherPackages()
     {

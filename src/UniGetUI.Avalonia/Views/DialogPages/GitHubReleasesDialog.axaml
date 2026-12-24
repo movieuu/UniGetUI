@@ -36,6 +36,12 @@
                     <TextBlock x:Name="SuggestedHint" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
                     <TextBlock x:Name="SuggestedProgress" TextWrapping="Wrap" FontSize="12" Opacity="0.7" IsVisible="False"/>
                     <TextBlock x:Name="SuggestedEmpty" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                    <Grid x:Name="BulkBar" ColumnDefinitions="Auto,Auto" ColumnSpacing="10" IsVisible="False">
+                        <CheckBox x:Name="SelectAllCheck" Grid.Column="0" VerticalAlignment="Center"/>
+                        <Button x:Name="BindSelectedButton" Grid.Column="1" Classes="accent" Height="30" MinWidth="150"
+                                HorizontalContentAlignment="Center"/>
+                    </Grid>
+                    <TextBlock x:Name="BulkStatus" TextWrapping="Wrap" FontSize="12" Opacity="0.8" IsVisible="False"/>
                     <StackPanel x:Name="SuggestedList" Spacing="4"/>
                 </StackPanel>
 
