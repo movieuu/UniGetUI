@@ -635,6 +635,95 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.NotEmpty(GitHubErrors.Describe(new TimeoutException("timed out")));
     }
 
+    private static TaskCanceledException SimulatedTimeout() =>
+        new("simulated timeout", new TimeoutException());
+
+    [Fact]
+    public void TimeoutsAreReportedAsEntriesInsteadOfEscapingResolve()
+    {
+        GitHubBinding binding = Binding(b =>
+        {
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{TOOL}", "Tool", "1.0")];
+        GitHubClient.ForgetCached();
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => throw SimulatedTimeout());
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        GitHubFeedEntry entry = manager.Resolve(binding, forceRefresh: true);
+        Assert.False(entry.Installable);
+        Assert.IsType<TaskCanceledException>(entry.Error);
+        Assert.Equal(GitHubErrors.Describe(SimulatedTimeout()), entry.Problem);
+        Assert.Null(entry.CachedFrom);
+    }
+
+    [Fact]
+    public void ATimeoutInOneRepositoryDoesNotBreakTheOtherEntries()
+    {
+        GitHubBinding slow = Binding(b =>
+        {
+            b.Repository = "owner/slow";
+            b.Name = "Slow";
+            b.UninstallKey = "{SLOW}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBinding fast = Binding(b =>
+        {
+            b.Repository = "owner/fast";
+            b.Name = "Fast";
+            b.UninstallKey = "{FAST}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(slow);
+        GitHubBindingStore.Upsert(fast);
+        ArpEntries.Source = () => [Entry("{SLOW}", "Slow", "1.0"), Entry("{FAST}", "Fast", "1.0")];
+        GitHubClient.ForgetCached();
+        GitHubClient.HandlerFactory = () => new StubHandler(request =>
+            request.RequestUri!.AbsoluteUri.Contains("/repos/owner/slow/")
+                ? throw SimulatedTimeout()
+                : JsonResponse([Release("v2.0.0", assets: ["Fast-x64.exe"])]));
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        IReadOnlyList<GitHubFeedEntry> entries = manager.ListEntries();
+        Assert.Equal(2, entries.Count);
+        GitHubFeedEntry slowEntry = entries.Single(entry => entry.Binding.Repository == "owner/slow");
+        Assert.IsType<TaskCanceledException>(slowEntry.Error);
+        Assert.Equal(GitHubErrors.Describe(SimulatedTimeout()), slowEntry.Problem);
+        GitHubFeedEntry fastEntry = entries.Single(entry => entry.Binding.Repository == "owner/fast");
+        Assert.Null(fastEntry.Error);
+        Assert.Equal("2.0.0", fastEntry.Version);
+        Assert.Equal("Fast-x64.exe", fastEntry.Asset!.Name);
+        Assert.True(fastEntry.Installable);
+    }
+
+    [Fact]
+    public void PreviewReportsTimeoutWithoutThrowing()
+    {
+        GitHubClient.ForgetCached();
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => throw SimulatedTimeout());
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        GitHubBindingPreview preview = manager.Preview(Binding(), forceRefresh: true);
+        Assert.False(preview.Ok);
+        Assert.Equal(GitHubErrors.Describe(SimulatedTimeout()), preview.Error);
+        Assert.Null(preview.Problem);
+    }
+
+    [Fact]
+    public void ValidateTokenPropagatesTimeouts()
+    {
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => throw SimulatedTimeout());
+        Assert.Throws<TaskCanceledException>(() => GitHubClient.ValidateToken("good-token"));
+    }
+
     [Fact]
     public void MergesWinGetManifestLinksWithoutDroppingOtherPackages()
     {
@@ -788,6 +877,7 @@ public sealed class GitHubReleasesTests : IDisposable
     [InlineData("rate-limit")]
     [InlineData("unauthorized")]
     [InlineData("network")]
+    [InlineData("timeout")]
     public void AFailedGitHubRequestMakesTheUpdatesListingFailInsteadOfReportingNoUpdates(string failure)
     {
         GitHubBinding binding = Binding(b =>
@@ -802,6 +892,7 @@ public sealed class GitHubReleasesTests : IDisposable
         {
             "rate-limit" => RateLimited(),
             "unauthorized" => StatusResponse(HttpStatusCode.Unauthorized),
+            "timeout" => throw new TaskCanceledException("simulated timeout", new TimeoutException()),
             _ => throw new HttpRequestException("The network is unreachable."),
         });
         GitHubReleases manager = new();

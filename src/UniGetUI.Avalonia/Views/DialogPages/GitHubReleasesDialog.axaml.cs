@@ -171,6 +171,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         FillSuggestions(suggestions);
         if (rows.Count > 0)
         {
+            _winGetRetries = 0;
             SuggestedProgress.IsVisible = false;
             if (!_scanningManifests)
                 _ = ScanManifestsAsync(rows, manifestRepositories);
@@ -180,11 +181,17 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             // WinGet may still be listing the installed packages right after startup: say so and
             // look again in a moment instead of leaving the dialog silently without matches.
             SuggestedProgress.IsVisible = true;
-            SuggestedProgress.Text = T("WinGet has not finished listing installed packages yet. Manifest matches will appear when it does.");
             if (_winGetRetries < 3)
             {
+                SuggestedProgress.Text = T("WinGet has not finished listing installed packages yet. Manifest matches will appear when it does.");
                 _winGetRetries++;
                 _ = RetryWinGetListingAsync();
+            }
+            else
+            {
+                // No more automatic retries: tell the user what to do instead of promising a
+                // result that will not arrive on its own.
+                SuggestedProgress.Text = T("WinGet is still listing installed packages. Reopen this dialog in a moment to see manifest matches.");
             }
         }
         else
@@ -657,6 +664,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
     }
 
+    private int _tokenOpSequence;
+
     private async Task SaveTokenAsync()
     {
         string? token = TokenBox.Text?.Trim();
@@ -665,15 +674,19 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             TokenStatus.Text = T("Paste a token first.");
             return;
         }
+        int sequence = ++_tokenOpSequence;
         SaveTokenButton.IsEnabled = false;
+        ClearTokenButton.IsEnabled = false;
+        TokenBox.IsEnabled = false;
         TokenStatus.Text = T("Verifying the token...");
         try
         {
             string? login = await Task.Run(() => GitHubClient.ValidateToken(token));
-            if (_closed)
+            if (_closed || sequence != _tokenOpSequence)
                 return;
             GitHubTokenStore.StoreToken(token);
-            TokenBox.Text = "";
+            if (string.Equals(TokenBox.Text?.Trim(), token, StringComparison.Ordinal))
+                TokenBox.Text = "";
             GitHubClient.ForgetCached();
             if (GitHubTokenStore.GetToken() is null)
                 TokenStatus.Text = T("The token could not be stored.");
@@ -682,15 +695,21 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             else
                 TokenStatus.Text = T("Token verified and saved in Windows Credential Manager.");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
-            if (!_closed)
+            // Never let a token check failure (timeout, network, GitHub error) escape this
+            // async void click handler: every failure is shown in the token status line.
+            if (!_closed && sequence == _tokenOpSequence)
                 TokenStatus.Text = T("Could not verify the token: {0}", GitHubErrorText(ex));
         }
         finally
         {
-            if (!_closed)
+            if (!_closed && sequence == _tokenOpSequence)
+            {
                 SaveTokenButton.IsEnabled = true;
+                ClearTokenButton.IsEnabled = true;
+                TokenBox.IsEnabled = true;
+            }
         }
     }
 
@@ -698,6 +717,10 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private void ClearToken()
     {
+        _tokenOpSequence++;
+        SaveTokenButton.IsEnabled = true;
+        ClearTokenButton.IsEnabled = true;
+        TokenBox.IsEnabled = true;
         GitHubTokenStore.DeleteToken();
         GitHubClient.ForgetCached();
         TokenStatus.Text = T("No token stored. GitHub requests are limited to 60 per hour.");

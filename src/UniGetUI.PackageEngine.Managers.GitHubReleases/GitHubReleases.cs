@@ -141,7 +141,7 @@ public sealed class GitHubReleases : PackageManager
         {
             info = GitHubClient.GetRepo(repository, forceRefresh);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || ex is TaskCanceledException)
         {
             Logger.Warn($"Could not read the GitHub repository {repository}: {ex.Message}");
         }
@@ -157,7 +157,7 @@ public sealed class GitHubReleases : PackageManager
                 AssetMatcher.WindowsInstallers(assets, AssetMatcher.ResolveArchitecture(binding.Architecture)), assets, null,
                 snapshot.Stale ? snapshot.FetchedAt : null);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || ex is TaskCanceledException)
         {
             return new GitHubBindingPreview(false, repository, info, null, null, null, null, null, null, false,
                 null, null, [], [], GitHubErrors.Describe(ex));
@@ -223,7 +223,7 @@ public sealed class GitHubReleases : PackageManager
             // Offline with a cached answer: keep the apps usable, but say the data is cached.
             return snapshot.Stale ? entry with { CachedFrom = snapshot.FetchedAt } : entry;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || ex is TaskCanceledException)
         {
             Logger.Warn($"Could not read the GitHub releases of {binding.Repository}: {ex.Message}");
             return new GitHubFeedEntry(binding, null, "", null, GitHubErrors.Describe(ex), ex);
@@ -242,7 +242,7 @@ public sealed class GitHubReleases : PackageManager
             IReadOnlyList<GitHubRelease> releases = GitHubClient.GetReleases(binding.Repository, forceRefresh: true);
             return GitHubFeed.Resolve(binding, releases, version);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || ex is TaskCanceledException)
         {
             Logger.Warn($"Could not read the GitHub releases of {binding.Repository}: {ex.Message}");
             throw;

@@ -3327,5 +3327,6 @@
   "Verifying the token...": "正在验证令牌…",
   "Token verified for @{0} and saved in Windows Credential Manager.": "令牌已验证（用户 @{0}）并保存到 Windows 凭据管理器。",
   "Token verified and saved in Windows Credential Manager.": "令牌已验证并保存到 Windows 凭据管理器。",
-  "Could not verify the token: {0}": "无法验证令牌：{0}"
+  "Could not verify the token: {0}": "无法验证令牌：{0}",
+  "WinGet is still listing installed packages. Reopen this dialog in a moment to see manifest matches.": "WinGet 仍在列出已安装的软件包。请稍后重新打开此窗口以查看清单匹配结果。"
 }
