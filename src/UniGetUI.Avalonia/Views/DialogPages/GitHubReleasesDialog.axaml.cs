@@ -48,12 +48,17 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private bool _loadedOnce;
     private bool _bindingSelected;
     private bool _updatingBulk;
+    private int _bulkSavedCount;
     private readonly List<SuggestionRow> _suggestionRows = [];
 
     private sealed record SuggestionRow(GitHubSuggestion Suggestion, CheckBox Check, Button Bind);
 
-    /// <summary>Whether a binding was added, edited or removed while the dialog was open.</summary>
-    public bool BindingsChanged => _bindingsChanged;
+    /// <summary>
+    /// Whether a binding was added, edited or removed while the dialog was open. Bulk bind runs
+    /// increment <see cref="_bulkSavedCount"/> from a background thread as soon as each binding is
+    /// written, so bindings saved before the dialog was closed mid-run are still reported.
+    /// </summary>
+    public bool BindingsChanged => _bindingsChanged || Volatile.Read(ref _bulkSavedCount) > 0;
 
     public GitHubReleasesDialog()
     {
@@ -601,23 +606,22 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 includePrerelease,
                 allowUnsigned,
                 draft => manager.Preview(draft, forceRefresh: false),
-                draft => GitHubBindingStore.Upsert(draft),
+                draft =>
+                {
+                    GitHubBindingStore.Upsert(draft);
+                    // Notify as soon as the binding hits disk, even if the dialog was closed while
+                    // this run was still going: the manager cache must not keep serving stale data.
+                    Interlocked.Increment(ref _bulkSavedCount);
+                    manager.NotifyBindingsChanged();
+                },
                 (done, total) => progress.Report((done, total)),
-                () => _closed));
+                () => _closed,
+                repository => GitHubBindingStore.FindByRepository(repository) is not null));
             if (_closed)
                 return;
             if (outcome.Bound > 0)
-            {
                 _bindingsChanged = true;
-                manager.NotifyBindingsChanged();
-            }
-            BulkStatus.Text = outcome.Failures.Count == 0
-                ? T("Bound {0} repositories.", outcome.Bound)
-                : T("Bound {0} repositories. {1} could not be bound: {2}",
-                    outcome.Bound,
-                    outcome.Failures.Count,
-                    string.Join("; ", outcome.Failures.Select(failure =>
-                        $"{failure.App.DisplayName} ({failure.Repository}): {failure.Reason}")));
+            BulkStatus.Text = GitHubBulkBinder.Summarize(outcome);
             await RefreshTrackedAsync();
             await RefreshSuggestionsAsync();
         }

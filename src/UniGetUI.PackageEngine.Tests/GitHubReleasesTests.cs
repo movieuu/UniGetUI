@@ -865,6 +865,138 @@ public sealed class GitHubReleasesTests : IDisposable
     }
 
     [Fact]
+    public void BulkBindRetriesARepositoryAfterAFailedPreview()
+    {
+        IReadOnlyList<GitHubSuggestion> suggestions =
+        [
+            Suggestion("A1_is1", "Alpha One", "owner/alpha"),
+            Suggestion("A2_is1", "Alpha Two", "owner/alpha"),
+            Suggestion("A3_is1", "Alpha Three", "owner/alpha"),
+        ];
+        List<GitHubBinding> saved = [];
+        int previews = 0;
+        GitHubBulkOutcome outcome = GitHubBulkBinder.Bind(
+            suggestions,
+            includePrerelease: false,
+            allowUnsigned: false,
+            preview: draft =>
+            {
+                previews++;
+                return previews == 1
+                    ? new GitHubBindingPreview(false, draft.Repository, null, null, null, null, null, null, null, false,
+                        null, null, [], [], "Temporary failure.")
+                    : SuccessfulPreview(draft.Repository);
+            },
+            save: saved.Add);
+
+        Assert.Equal(1, outcome.Bound);
+        Assert.Equal(2, previews);
+        GitHubBinding draft = Assert.Single(saved);
+        Assert.Equal("Alpha Two", draft.Name);
+        Assert.Equal("A2_is1", draft.UninstallKey);
+        Assert.Equal(2, outcome.Failures.Count);
+        Assert.Equal("Alpha One", outcome.Failures[0].App.DisplayName);
+        Assert.Equal("Temporary failure.", outcome.Failures[0].Reason);
+        Assert.Equal("Alpha Three", outcome.Failures[1].App.DisplayName);
+        Assert.Equal(CoreTools.Translate("This repository is already bound to another app."), outcome.Failures[1].Reason);
+    }
+
+    [Fact]
+    public void BulkBindSkipsRepositoriesThatAreAlreadyBound()
+    {
+        IReadOnlyList<GitHubSuggestion> suggestions =
+        [
+            Suggestion("A_is1", "Alpha", "owner/alpha"),
+            Suggestion("B_is1", "Beta", "owner/beta"),
+        ];
+        List<GitHubBinding> saved = [];
+        List<string> previewed = [];
+        GitHubBulkOutcome outcome = GitHubBulkBinder.Bind(
+            suggestions,
+            includePrerelease: false,
+            allowUnsigned: false,
+            preview: draft =>
+            {
+                previewed.Add(draft.Repository);
+                return SuccessfulPreview(draft.Repository);
+            },
+            save: saved.Add,
+            isBound: repository => repository == "owner/alpha");
+
+        Assert.Equal(1, outcome.Bound);
+        GitHubBinding draft = Assert.Single(saved);
+        Assert.Equal("owner/beta", draft.Repository);
+        Assert.Equal(new[] { "owner/beta" }, previewed);
+        GitHubBulkFailure failure = Assert.Single(outcome.Failures);
+        Assert.Equal("owner/alpha", failure.Repository);
+        Assert.Equal("Alpha", failure.App.DisplayName);
+        Assert.Equal(CoreTools.Translate("This repository is already bound."), failure.Reason);
+
+        // A binding saved while the preview was running must not be overwritten either.
+        int checks = 0;
+        saved.Clear();
+        GitHubBulkOutcome raced = GitHubBulkBinder.Bind(
+            [Suggestion("A_is1", "Alpha", "owner/alpha")],
+            includePrerelease: false,
+            allowUnsigned: false,
+            preview: candidate => SuccessfulPreview(candidate.Repository),
+            save: saved.Add,
+            isBound: _ => checks++ > 0);
+        Assert.Equal(0, raced.Bound);
+        Assert.Empty(saved);
+        Assert.Equal(2, checks);
+        Assert.Equal(CoreTools.Translate("This repository is already bound."), Assert.Single(raced.Failures).Reason);
+    }
+
+    [Fact]
+    public void BulkSummaryListsOnlyTheFirstFailuresAndGroupsTheRest()
+    {
+        Assert.Equal(
+            CoreTools.Translate("Bound {0} repositories.", 3),
+            GitHubBulkBinder.Summarize(new GitHubBulkOutcome(3, [])));
+
+        static GitHubBulkFailure Failure(int index, string reason) =>
+            new(new InstalledAppInfo($"K{index}", false, $"App{index}", "1.0", "Vendor", null, null, null),
+                $"owner/repo{index}",
+                reason);
+
+        GitHubBulkOutcome few = new(1, [Failure(1, "Not found."), Failure(2, "Not found.")]);
+        Assert.Equal(
+            CoreTools.Translate(
+                "Bound {0} repositories. {1} could not be bound: {2}",
+                1,
+                2,
+                "App1 (owner/repo1): Not found.; App2 (owner/repo2): Not found."),
+            GitHubBulkBinder.Summarize(few));
+
+        GitHubBulkOutcome many = new(0,
+        [
+            Failure(1, "Not found."),
+            Failure(2, "Not found."),
+            Failure(3, "Not found."),
+            Failure(4, "Not found."),
+            Failure(5, "Not found."),
+            Failure(6, "Rate limit."),
+            Failure(7, "Rate limit."),
+            Failure(8, "Not found."),
+        ]);
+        string details = string.Join("; ", Enumerable.Range(1, 5).Select(i => $"App{i} (owner/repo{i}): Not found."));
+        string summary = GitHubBulkBinder.Summarize(many);
+        Assert.Equal(
+            CoreTools.Translate(
+                "Bound {0} repositories. {1} could not be bound: {2}; and {3} more, mostly: {4}",
+                0,
+                8,
+                details,
+                3,
+                "Rate limit."),
+            summary);
+        Assert.Contains("App5 (owner/repo5)", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("App6", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("App8", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void MergesWinGetManifestLinksWithoutDroppingOtherPackages()
     {
         GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
