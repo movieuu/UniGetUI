@@ -14,6 +14,7 @@ using UniGetUI.PackageEngine.Managers.WinInstallerManager;
 using UniGetUI.PackageEngine.Managers.WinInstallerManager.Internal;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.Serializable;
+using WinGetManager = UniGetUI.PackageEngine.Managers.WingetManager.WinGet;
 
 namespace UniGetUI.PackageEngine.Tests;
 
@@ -42,6 +43,7 @@ public sealed class GitHubReleasesTests : IDisposable
         WinInstallerRunner.IsAdministrator = UniGetUI.Core.Tools.CoreTools.IsAdministrator;
         WinInstallerRunner.RunProcess = WinInstallerRunner.RunProcessAsync;
         Authenticode.Verify = Authenticode.VerifyFile;
+        GitHubOperationHelper.WinGetSilentSwitchesLookup = WinGetManager.TryGetSilentSwitches;
         ArpEntries.Source = ArpEntries.ReadRegistry;
         try { Directory.Delete(_directory, recursive: true); }
         catch (IOException) { }
@@ -1455,6 +1457,200 @@ public sealed class GitHubReleasesTests : IDisposable
     private static byte[] InnoInstaller() =>
         [.. File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe")),
             .. Encoding.ASCII.GetBytes("Inno Setup Setup Data (6.3.0)")];
+
+    private static byte[] CustomInstaller() =>
+        File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+
+    private static GitHubRelease ServerRelease(string tag, string assetName, StaticFileServer server, byte[] installer)
+    {
+        string sha = Convert.ToHexStringLower(SHA256.HashData(installer));
+        return new GitHubRelease
+        {
+            TagName = tag,
+            Assets =
+            [
+                new GitHubAsset
+                {
+                    Name = assetName,
+                    BrowserDownloadUrl = server.Url,
+                    Size = installer.Length,
+                    Digest = "sha256:" + sha,
+                },
+            ],
+        };
+    }
+
+    [Fact]
+    public async Task TheGitHubInstallPipelineUsesTheWinGetManifestSwitchesForACustomInstaller()
+    {
+        byte[] installer = CustomInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.8.0", "Filee-2.8.0-win-Setup.exe", server, installer)]));
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        GitHubWinGetCache.Save(
+        [
+            new GitHubWinGetEntry
+            {
+                Id = "KnifeLemon.Filee",
+                Repository = "KnifeLemon/Filee",
+                CheckedAt = DateTimeOffset.UtcNow.ToString("O"),
+            },
+        ]);
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "KnifeLemon/Filee";
+            b.Name = "Filee";
+            b.UninstallKey = "{FILEE}_is1";
+            b.UninstallPerMachine = true;
+            b.Scope = "machine";
+            b.AutoMatched = true;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{FILEE}_is1", "Filee", "2.8.0", perMachine: true)];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Open Source Developer");
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Filee", binding.PackageId, "2.7.0", "2.8.0", manager.SourceFor(binding), manager);
+
+        // Without the WinGet switches the custom installer cannot be run silently, and the user is
+        // told how to provide them.
+        GitHubOperationHelper.WinGetSilentSwitchesLookup = (_, _) => null;
+        InvalidDataException unknown = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
+        Assert.Equal(
+            CoreTools.Translate(
+                "UniGetUI does not know how to run {0} silently. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and write its silent switches under silent install arguments, then try again.",
+                "Filee-2.8.0-win-Setup.exe"),
+            unknown.Message);
+        Assert.StartsWith("The downloaded installer could not be read", unknown.InnerException!.Message);
+        Assert.Empty(started);
+
+        // WinGet's manifest says how to run this installer, so the pipeline uses those switches.
+        GitHubOperationHelper.WinGetSilentSwitchesLookup = (id, url) =>
+            id == "KnifeLemon.Filee" && url == server.Url ? "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" : null;
+        List<string> log = [];
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        InstallerProcess process = Assert.Single(started);
+        Assert.Equal("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", process.Arguments);
+        Assert.EndsWith("Tool-Setup-2.0.0.exe", process.FileName);
+        Assert.Contains(log, line => line.Contains("WinGet manifest") && line.Contains("/VERYSILENT"));
+    }
+
+    [Fact]
+    public async Task ExplicitInstallArgumentsWinOverTheWinGetManifestSwitches()
+    {
+        byte[] installer = CustomInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.8.0", "Filee-2.8.0-win-Setup.exe", server, installer)]));
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        GitHubWinGetCache.Save(
+        [
+            new GitHubWinGetEntry
+            {
+                Id = "KnifeLemon.Filee",
+                Repository = "KnifeLemon/Filee",
+                CheckedAt = DateTimeOffset.UtcNow.ToString("O"),
+            },
+        ]);
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "KnifeLemon/Filee";
+            b.Name = "Filee";
+            b.UninstallKey = "{FILEE}_is1";
+            b.UninstallPerMachine = true;
+            b.Scope = "machine";
+            b.InstallArguments = "/CUSTOM";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        List<InstallerProcess> started = [];
+        int lookups = 0;
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Open Source Developer");
+        GitHubOperationHelper.WinGetSilentSwitchesLookup = (_, _) =>
+        {
+            lookups++;
+            return "/FROMWINGET";
+        };
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Filee", binding.PackageId, "2.7.0", "2.8.0", manager.SourceFor(binding), manager);
+
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            _ => { }, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        Assert.Equal(0, lookups);
+        Assert.Equal("/CUSTOM", Assert.Single(started).Arguments);
+    }
+
+    [Fact]
+    public async Task TheGitHubInstallPipelineExplainsAnUnsignedInstallerAndHonoursTheBindingSwitch()
+    {
+        byte[] installer = InnoInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.0.0", "Tool-Setup-2.0.0.exe", server, installer)]));
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "debpalash/VoiceStudio";
+            b.Name = "VoiceStudio";
+            b.UninstallKey = "{VOICE}";
+            b.UninstallPerMachine = true;
+            b.Scope = "machine";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{VOICE}", "VoiceStudio", "2.0.0", perMachine: true)];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("VoiceStudio", binding.PackageId, "1.0.0", "2.0.0", manager.SourceFor(binding), manager);
+
+        InvalidDataException refused = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
+        Assert.Equal(
+            CoreTools.Translate(
+                "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and enable \"Allow unsigned installers (skip the Authenticode check)\", then try again.",
+                "Tool-Setup-2.0.0.exe"),
+            refused.Message);
+        Assert.StartsWith("Windows does not trust this installer", refused.InnerException!.Message);
+        Assert.Empty(started);
+
+        // Once the binding allows unsigned installers, the same update runs.
+        binding.AllowUnsigned = true;
+        GitHubBindingStore.Upsert(binding);
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            _ => { }, _ => { }, CancellationToken.None);
+        Assert.Equal(OperationVeredict.Success, verdict);
+        Assert.Equal(InstallerKinds.InstallArguments(InstallerKind.Inno), Assert.Single(started).Arguments);
+    }
 
     [Fact]
     public async Task OriginalRemoteFeedItemsKeepTheirDeclaredInstallerAndSwitches()

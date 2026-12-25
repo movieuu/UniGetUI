@@ -2859,6 +2859,90 @@ public sealed class WinGetManagerTests : IDisposable
     }
 
     [Fact]
+    public void TryGetSilentSwitchesReadsTheSwitchesOfTheMatchingInstaller()
+    {
+        const string url = "https://github.com/KnifeLemon/Filee/releases/download/v2.8.0/Filee-2.8.0-win-Setup.exe";
+        PackageQuery? asked = null;
+
+        string? switches = PingetPackageDetailsProvider.TryGetSilentSwitches(
+            "KnifeLemon.Filee",
+            url,
+            query =>
+            {
+                asked = query;
+                return CreatePingetShowResult(
+                    installerUrls: [url, "https://github.com/KnifeLemon/Filee/releases/download/v2.8.0/Filee-2.8.0-win-arm64-Setup.exe"],
+                    silentSwitches: "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+                );
+            }
+        );
+
+        Assert.Equal("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", switches);
+        Assert.NotNull(asked);
+        Assert.Equal("KnifeLemon.Filee", asked!.Id);
+        Assert.True(asked.Exact);
+        Assert.Equal("winget", asked.Source);
+    }
+
+    [Fact]
+    public void TryGetSilentSwitchesMatchesTheSameInstallerOfAnotherVersion()
+    {
+        string? switches = PingetPackageDetailsProvider.TryGetSilentSwitches(
+            "KnifeLemon.Filee",
+            "https://github.com/KnifeLemon/Filee/releases/download/v2.9.0/Filee-2.9.0-win-Setup.exe",
+            _ => CreatePingetShowResult(
+                installerUrls:
+                [
+                    "https://github.com/KnifeLemon/Filee/releases/download/v2.8.0/Filee-2.8.0-win-Setup.exe",
+                    "https://github.com/KnifeLemon/Filee/releases/download/v2.8.0/Filee-2.8.0-win-arm64-Setup.exe",
+                ],
+                silentSwitches: "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+            )
+        );
+
+        Assert.Equal("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", switches);
+    }
+
+    [Fact]
+    public void TryGetSilentSwitchesIgnoresWindowsInstallerPackagesAndUnknownInstallers()
+    {
+        const string exe = "https://example.test/Tool-2.8.0-win-Setup.exe";
+        static ShowResult Result(string url, string? type, string? silent, string? progress = null) =>
+            CreatePingetShowResult(
+                installerUrls: [url],
+                installerType: type,
+                silentSwitches: silent,
+                silentWithProgress: progress
+            );
+
+        // Windows Installer packages are run with msiexec by UniGetUI itself.
+        Assert.Null(PingetPackageDetailsProvider.SilentSwitchesFor(
+            Result(exe, "msi", "/qn").Manifest.Installers, exe));
+        Assert.Null(PingetPackageDetailsProvider.SilentSwitchesFor(
+            Result("https://example.test/Tool-2.8.0-x64.msi", "exe", "/qn").Manifest.Installers,
+            "https://example.test/Tool-2.8.0-x64.msi"));
+
+        // An installer the manifest does not describe, or describes without switches, gives nothing.
+        Assert.Null(PingetPackageDetailsProvider.SilentSwitchesFor(
+            Result("https://example.test/Other-1.0.0.exe", "exe", "/S").Manifest.Installers, exe));
+        Assert.Null(PingetPackageDetailsProvider.SilentSwitchesFor(
+            Result(exe, "exe", null).Manifest.Installers, exe));
+
+        // SilentWithProgress is used when the manifest declares no fully silent switch.
+        Assert.Equal("/SILENT", PingetPackageDetailsProvider.SilentSwitchesFor(
+            Result(exe, "exe", null, "/SILENT").Manifest.Installers, exe));
+
+        // Two installers of the same project that disagree cannot be told apart by file name.
+        List<Installer> conflicting =
+        [
+            .. Result("https://example.test/Tool-2.8.0-win-Setup.exe", "exe", "/S").Manifest.Installers,
+            .. Result("https://example.test/Tool-2.9.0-win-Setup.exe", "exe", "/VERYSILENT").Manifest.Installers,
+        ];
+        Assert.Null(PingetPackageDetailsProvider.SilentSwitchesFor(
+            conflicting, "https://example.test/Tool-3.0.0-win-Setup.exe"));
+    }
+
+    [Fact]
     public void TryGetInstallerHostsForVersionRejectsAManifestOfAnotherVersion()
     {
         var package = CreatePingetQueryPackage();
@@ -6270,7 +6354,10 @@ public sealed class WinGetManagerTests : IDisposable
     private static ShowResult CreatePingetShowResult(
         string? description = "Contoso description",
         string? shortDescription = null,
-        IReadOnlyList<string>? installerUrls = null
+        IReadOnlyList<string>? installerUrls = null,
+        string? installerType = "exe",
+        string? silentSwitches = null,
+        string? silentWithProgress = null
     )
     {
         var package = new SearchMatch
@@ -6284,11 +6371,14 @@ public sealed class WinGetManagerTests : IDisposable
         var installer = new Installer
         {
             Architecture = "x64",
-            InstallerType = "exe",
+            InstallerType = installerType,
             Url = "https://example.test/installer.exe",
             Sha256 = "ABC123",
             ReleaseDate = "2026-04-27",
             PackageDependencies = ["Contoso.Dependency [2.0]"],
+            Switches = silentSwitches is null && silentWithProgress is null
+                ? null
+                : new InstallerSwitches { Silent = silentSwitches, SilentWithProgress = silentWithProgress },
         };
         List<Installer> installers = installerUrls is null
             ? [installer]

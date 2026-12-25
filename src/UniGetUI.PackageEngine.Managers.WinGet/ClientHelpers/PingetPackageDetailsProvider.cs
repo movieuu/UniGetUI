@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Devolutions.Pinget.Core;
 using UniGetUI.Core.Data;
 using UniGetUI.Core.Logging;
@@ -791,6 +792,131 @@ internal sealed class PingetPackageDetailsProvider : IPingetPackageDetailsProvid
             return urls;
 
         return TryGetInstallerUrlsCore(package, null, requireExactVersion: false, showPackage);
+    }
+
+    private static readonly string[] NonExeInstallerTypes =
+    [
+        "msi",
+        "wix",
+        "msix",
+        "msixbundle",
+        "appx",
+        "appxbundle",
+        "msstore",
+        "zip",
+        "portable",
+    ];
+
+    private static readonly string[] NonExeInstallerExtensions =
+    [
+        ".msi",
+        ".msix",
+        ".msixbundle",
+        ".appx",
+        ".appxbundle",
+        ".zip",
+    ];
+
+    /// <summary>
+    /// The silent switches the WinGet manifest of <paramref name="packageId"/> declares for the
+    /// installer at <paramref name="installerUrl"/> (or, when that release is not indexed yet, for
+    /// an installer of the same project whose file name only differs by version digits). Returns
+    /// null when WinGet does not describe the installer, only describes a Windows Installer or
+    /// package format, or declares no silent switches.
+    /// </summary>
+    internal static string? TryGetSilentSwitches(
+        string packageId,
+        string installerUrl,
+        Func<PackageQuery, ShowResult>? showPackage = null
+    )
+    {
+        string id = packageId.Trim();
+        string url = installerUrl.Trim();
+        if (id.Length == 0 || url.Length == 0)
+            return null;
+        try
+        {
+            PackageQuery query = new()
+            {
+                Id = id,
+                Exact = true,
+                Source = "winget",
+            };
+            ShowResult result = (showPackage ?? ShowWithRepository)(query);
+            return SilentSwitchesFor(result.Manifest.Installers, url);
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug(
+                $"Could not read the silent switches of {packageId} from its WinGet manifest: {ex.Message}"
+            );
+            return null;
+        }
+    }
+
+    internal static string? SilentSwitchesFor(IReadOnlyList<Installer> installers, string installerUrl)
+    {
+        string url = installerUrl.Trim();
+        if (url.Length == 0)
+            return null;
+        Installer? matched = installers.FirstOrDefault(installer =>
+            string.Equals(installer.Url, url, StringComparison.OrdinalIgnoreCase)
+        );
+        matched ??= MatchInstallerByFileName(installers, url);
+        if (matched is null || !CanUseSilentSwitches(matched, url))
+            return null;
+        string? switches = DeclaredSilentSwitches(matched);
+        return string.IsNullOrWhiteSpace(switches) ? null : switches.Trim();
+    }
+
+    private static string? DeclaredSilentSwitches(Installer installer) =>
+        installer.Switches?.Silent ?? installer.Switches?.SilentWithProgress;
+
+    private static bool CanUseSilentSwitches(Installer installer, string installerUrl)
+    {
+        string type = (installer.InstallerType ?? "").Trim().ToLowerInvariant();
+        if (NonExeInstallerTypes.Contains(type))
+            return false;
+        string path = installerUrl.Split('?', '#')[0];
+        string extension = Path.GetExtension(path).ToLowerInvariant();
+        return !NonExeInstallerExtensions.Contains(extension);
+    }
+
+    private static Installer? MatchInstallerByFileName(IReadOnlyList<Installer> installers, string installerUrl)
+    {
+        string wanted = NormalizeInstallerFileName(installerUrl);
+        if (wanted.Length == 0)
+            return null;
+        Installer[] matches = installers
+            .Where(installer =>
+                !string.IsNullOrWhiteSpace(installer.Url)
+                && string.Equals(
+                    NormalizeInstallerFileName(installer.Url),
+                    wanted,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            .ToArray();
+        if (matches.Length == 0)
+            return null;
+        string? first = DeclaredSilentSwitches(matches[0]);
+        return matches.All(match =>
+            string.Equals(DeclaredSilentSwitches(match), first, StringComparison.Ordinal)
+        )
+            ? matches[0]
+            : null;
+    }
+
+    private static string NormalizeInstallerFileName(string url)
+    {
+        string path = url.Trim().Split('?', '#')[0];
+        int slash = path.LastIndexOf('/');
+        string name = slash >= 0 ? path[(slash + 1)..] : path;
+        if (name.Length == 0)
+            return "";
+        // Version digits ("2.8.0") become "#", so a manifest for an older release still matches
+        // the same installer of the next release; architecture digits ("x64", "arm64") do too.
+        return Regex.Replace(name, @"\d+(?:\.\d+)*", "#");
     }
 
     /// <summary>

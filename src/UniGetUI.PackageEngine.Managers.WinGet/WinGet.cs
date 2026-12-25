@@ -336,6 +336,17 @@ namespace UniGetUI.PackageEngine.Managers.WingetManager
             return PingetPackageDetailsProvider.TryGetInstallerUrlsForPackages(packages);
         }
 
+        /// <summary>
+        /// The silent switches the WinGet manifest of <paramref name="packageId"/> declares for the
+        /// installer at <paramref name="installerUrl"/>, or null when WinGet does not describe that
+        /// installer or declares no silent switches for it. Used as a fallback for installers whose
+        /// own silent switches UniGetUI cannot detect.
+        /// </summary>
+        public static string? TryGetSilentSwitches(string packageId, string installerUrl)
+        {
+            return PingetPackageDetailsProvider.TryGetSilentSwitches(packageId, installerUrl);
+        }
+
         public bool ReportedUpdateNotApplicable(
             IReadOnlyList<string> processOutput,
             int returnCode

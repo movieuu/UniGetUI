@@ -17,6 +17,7 @@
         <ProjectReference Include="..\UniGetUI.PackageEngine.Interfaces\UniGetUI.PackageEngine.Interfaces.csproj" />
         <ProjectReference Include="..\UniGetUI.PackageEngine.PackageManagerClasses\UniGetUI.PackageEngine.Classes.csproj" />
         <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.Generic.InstallerFeeds\UniGetUI.PackageEngine.Managers.Generic.InstallerFeeds.csproj" />
+        <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.WinGet\UniGetUI.PackageEngine.Managers.WinGet.csproj" />
         <ProjectReference Include="..\UniGetUI.PackageEngine.Managers.WinInstaller\UniGetUI.PackageEngine.Managers.WinInstaller.csproj" />
     </ItemGroup>
 

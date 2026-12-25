@@ -17,6 +17,12 @@ internal static class WinInstallerRunner
     private const int RestartRequired = 3010;
     private const int RestartInitiated = 1641;
 
+    /// <summary>Start of the error thrown when an installer is not validly signed.</summary>
+    internal const string UntrustedInstallerMessagePrefix = "Windows does not trust this installer";
+
+    /// <summary>Start of the error thrown when the silent switches of an installer cannot be read.</summary>
+    internal const string UnreadableInstallerMessagePrefix = "The downloaded installer could not be read";
+
     internal static string MsiExecPath => Path.Combine(Environment.SystemDirectory, "msiexec.exe");
 
     internal static Func<InstallerProcess, Task<int>> RunProcess { get; set; } = RunProcessAsync;
@@ -114,7 +120,7 @@ internal static class WinInstallerRunner
         {
             if (item.Details.InstallArguments is null)
                 throw new InvalidDataException(
-                    $"The downloaded installer could not be read ({failure?.Message}), and no silent switches are known for it. "
+                    $"{UnreadableInstallerMessagePrefix} ({failure?.Message}), and no silent switches are known for it. "
                     + "Set its silent switches as installArguments for this package.");
             log($"The downloaded installer could not be read ({failure?.Message}); installing it with the details declared for this package.");
             return item;
@@ -160,7 +166,7 @@ internal static class WinInstallerRunner
         else if (allowUnsigned)
             log($"The installer is {check.Describe()}, but its catalog allows unsigned packages.");
         else
-            throw new InvalidDataException($"Windows does not trust this installer: it is {check.Describe()}. "
+            throw new InvalidDataException($"{UntrustedInstallerMessagePrefix}: it is {check.Describe()}. "
                 + "Publish an installer with a valid Authenticode signature, or set allowUnsignedPackages on its catalog.");
     }
 
