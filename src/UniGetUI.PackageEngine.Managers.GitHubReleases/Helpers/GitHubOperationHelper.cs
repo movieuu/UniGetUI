@@ -71,18 +71,16 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
         bool allowUnsigned = binding.AllowUnsigned || Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
         try
         {
-            verdict = await WinInstallerRunner.InstallAsync(item, allowUnsigned, log, progress, cancellationToken, adoptStagedIdentity: true);
+            // manualFallback: when the automatic installation cannot run (silent switches unknown,
+            // silent exit code non-zero), the downloaded and verified installer is opened with its
+            // regular wizard so the user can finish by hand.
+            verdict = await WinInstallerRunner.InstallAsync(item, allowUnsigned, log, progress, cancellationToken,
+                adoptStagedIdentity: true, manualFallback: true);
         }
         catch (InvalidDataException ex) when (!allowUnsigned && IsUntrustedInstaller(ex))
         {
             throw new InvalidDataException(CoreTools.Translate(
                 "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, allow unsigned installers on the GitHub Releases settings page (or enable \"Allow unsigned installers\" on this binding), then try again.",
-                entry.Asset.Name), ex);
-        }
-        catch (InvalidDataException ex) when (IsUnreadableInstaller(ex))
-        {
-            throw new InvalidDataException(CoreTools.Translate(
-                "UniGetUI does not know how to run {0} silently. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and write its silent switches under silent install arguments, then try again.",
                 entry.Asset.Name), ex);
         }
         if (verdict == OperationVeredict.Success)
@@ -98,9 +96,6 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
 
     private static bool IsUntrustedInstaller(InvalidDataException ex) =>
         ex.Message.StartsWith(WinInstallerRunner.UntrustedInstallerMessagePrefix, StringComparison.Ordinal);
-
-    private static bool IsUnreadableInstaller(InvalidDataException ex) =>
-        ex.Message.StartsWith(WinInstallerRunner.UnreadableInstallerMessagePrefix, StringComparison.Ordinal);
 
     /// <summary>
     /// The silent switches WinGet's manifest declares for this exact installer, when the app is in

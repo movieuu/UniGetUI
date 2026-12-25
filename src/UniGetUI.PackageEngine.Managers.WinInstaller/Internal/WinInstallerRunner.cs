@@ -34,7 +34,8 @@ internal static class WinInstallerRunner
     internal static TimeSpan UninstallPollInterval { get; set; } = TimeSpan.FromSeconds(2);
 
     public static async Task<OperationVeredict> InstallAsync(WinFeedItem item, bool allowUnsigned, Action<string> log,
-        Action<OperationProgress> progress, CancellationToken cancellationToken, bool adoptStagedIdentity = false)
+        Action<OperationProgress> progress, CancellationToken cancellationToken, bool adoptStagedIdentity = false,
+        bool manualFallback = false)
     {
         string staging = Directory.CreateTempSubdirectory("UniGetUI-installer-").FullName;
         try
@@ -43,11 +44,24 @@ internal static class WinInstallerRunner
             await FeedStaging.StageAsync(item.Location, item.Size, staged, log, progress, cancellationToken);
             using var held = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read);
             FeedStaging.VerifyHash(item.Sha256, staged);
-            if (item.Location.IsFile)
-                VerifyIdentity(item, staged);
-            else if (adoptStagedIdentity)
-                item = AdoptStagedIdentity(item, staged, log);
-            VerifySignature(staged, allowUnsigned, log);
+            try
+            {
+                if (item.Location.IsFile)
+                    VerifyIdentity(item, staged);
+                else if (adoptStagedIdentity)
+                    item = AdoptStagedIdentity(item, staged, log);
+                VerifySignature(staged, allowUnsigned, log);
+            }
+            catch (InvalidDataException ex) when (manualFallback && IsUntrustedInstaller(ex))
+            {
+                // An installer whose signature is rejected is never started, not even interactively.
+                throw;
+            }
+            catch (InvalidDataException ex) when (manualFallback)
+            {
+                // The installer is authentic (its hash matched) but UniGetUI cannot run it silently.
+                return await RunManuallyAsync(item, staged, staging, log, progress, ex.Message, cancellationToken);
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
             progress(OperationProgress.ForStage(OperationProgressStage.Installing));
@@ -57,8 +71,14 @@ internal static class WinInstallerRunner
             if (await RunAsync(process, log) is not { } code)
                 return OperationVeredict.Canceled;
             var verdict = Verdict(code, log);
-            if (verdict == OperationVeredict.Failure && File.Exists(logFile))
-                LogMsiErrors(logFile, log);
+            if (verdict == OperationVeredict.Failure)
+            {
+                if (File.Exists(logFile))
+                    LogMsiErrors(logFile, log);
+                if (manualFallback)
+                    return await RunManuallyAsync(item, staged, staging, log, progress,
+                        $"The silent installation failed with exit code {code}.", cancellationToken);
+            }
             return verdict;
         }
         finally
@@ -67,6 +87,37 @@ internal static class WinInstallerRunner
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+    }
+
+    private static bool IsUntrustedInstaller(InvalidDataException ex) =>
+        ex.Message.StartsWith(UntrustedInstallerMessagePrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Runs the already staged (hash-checked, signature-accepted) installer with its regular
+    /// wizard instead of the silent switches, so the user can finish the installation by hand
+    /// when the automatic installation could not run.
+    /// </summary>
+    private static async Task<OperationVeredict> RunManuallyAsync(WinFeedItem item, string staged, string staging,
+        Action<string> log, Action<OperationProgress> progress, string reason, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        progress(OperationProgress.ForStage(OperationProgressStage.Installing));
+        InstallerProcess process = ManualProcess(item, staged);
+        log($"{reason} Opening the installer so it can be completed manually: {Path.GetFileName(process.FileName)}");
+        if (await RunAsync(process, log) is not { } code)
+            return OperationVeredict.Canceled;
+        OperationVeredict verdict = Verdict(code, log);
+        if (verdict == OperationVeredict.Success)
+            log($"The manual installation of {item.Name} finished.");
+        return verdict;
+    }
+
+    internal static InstallerProcess ManualProcess(WinFeedItem item, string staged)
+    {
+        bool elevated = !IsAdministrator() && (item.Details.Kind == InstallerKind.Msi ? !item.Details.PerUser : item.Details.PerMachine);
+        return item.Details.Kind == InstallerKind.Msi
+            ? new InstallerProcess(MsiExecPath, $"/i \"{staged}\"", elevated)
+            : new InstallerProcess(staged, "", elevated);
     }
 
     internal static string StagedName(WinFeedItem item)

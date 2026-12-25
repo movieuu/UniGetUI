@@ -1,5 +1,6 @@
 #if WINDOWS
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using UniGetUI.Core.Tools;
@@ -53,6 +54,8 @@ public sealed class WinInstallerTests : IDisposable
         Authenticode.Verify = Authenticode.VerifyFile;
         InstalledMatcher.RelatedProducts = MsiDatabase.RelatedProducts;
         ArpEntries.Source = ArpEntries.ReadRegistry;
+        FeedStaging.HandlerFactory = null;
+        FeedStaging.RetryDelay = TimeSpan.FromSeconds(1);
         WinFeed.ForgetReadFiles();
         WinFeed.ForgetCachedIndexes();
         Directory.Delete(_directory, recursive: true);
@@ -524,6 +527,95 @@ public sealed class WinInstallerTests : IDisposable
         var log = new List<string>();
         Assert.Equal(OperationVeredict.Success, await WinInstallerRunner.InstallAsync(item, true, log.Add, _ => { }, CancellationToken.None));
         Assert.Contains(log, l => l.Contains("allows unsigned"));
+    }
+
+    [Fact]
+    public async Task AFailedSilentInstallIsRetriedWithTheInteractiveInstaller()
+    {
+        Installer("feed/Tool.exe");
+        var item = WinFeed.ScanFolder(Path.Combine(_directory, "feed"), CancellationToken.None).Single();
+        int calls = 0;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            _started.Add(process);
+            calls++;
+            return Task.FromResult(calls == 1 ? 1 : 0);
+        };
+        var log = new List<string>();
+
+        Assert.Equal(OperationVeredict.Success, await WinInstallerRunner.InstallAsync(
+            item, false, log.Add, _ => { }, CancellationToken.None, manualFallback: true));
+
+        Assert.Equal(2, _started.Count);
+        Assert.Equal("/S", _started[0].Arguments);
+        Assert.Equal("", _started[1].Arguments);
+        Assert.Contains(log, line => line.Contains("exit code 1") && line.Contains("Opening the installer"));
+        Assert.Contains(log, line => line.Contains("manual installation of"));
+    }
+
+    [Fact]
+    public async Task AnUnsignedInstallerIsNotOpenedForManualInstallation()
+    {
+        Installer("feed/Tool.exe");
+        var item = WinFeed.ScanFolder(Path.Combine(_directory, "feed"), CancellationToken.None).Single();
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+
+        InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            WinInstallerRunner.InstallAsync(item, false, _ => { }, _ => { }, CancellationToken.None, manualFallback: true));
+
+        Assert.Contains("not signed", error.Message);
+        Assert.Empty(_started);
+    }
+
+    [Fact]
+    public async Task ATransientDownloadFailureIsRetried()
+    {
+        byte[] payload = Encoding.UTF8.GetBytes("installer-bytes");
+        int requests = 0;
+        FeedStaging.HandlerFactory = () => new StubHandler(_ =>
+        {
+            requests++;
+            if (requests == 1)
+                throw new HttpRequestException("The SSL connection could not be established, see inner exception.",
+                    new IOException("Received an unexpected EOF or 0 bytes from the transport stream."));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
+        });
+        FeedStaging.RetryDelay = TimeSpan.Zero;
+        string destination = Path.Combine(_directory, "download.exe");
+        var log = new List<string>();
+
+        await FeedStaging.StageAsync(new Uri("https://example.test/Tool.exe"), payload.Length, destination,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(payload, File.ReadAllBytes(destination));
+        Assert.Equal(2, requests);
+        Assert.Contains(log, line => line.Contains("Retrying (2 of 5)"));
+    }
+
+    [Fact]
+    public async Task APermanentDownloadFailureIsNotRetried()
+    {
+        int requests = 0;
+        FeedStaging.HandlerFactory = () => new StubHandler(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        FeedStaging.RetryDelay = TimeSpan.Zero;
+        string destination = Path.Combine(_directory, "missing.exe");
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            FeedStaging.StageAsync(new Uri("https://example.test/Missing.exe"), 10, destination,
+                _ => { }, _ => { }, CancellationToken.None));
+
+        Assert.Equal(1, requests);
+        Assert.False(File.Exists(destination));
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(respond(request));
     }
 
     [Fact]

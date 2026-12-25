@@ -23,12 +23,15 @@ namespace UniGetUI.PackageEngine.Tests;
 public sealed class GitHubReleasesTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), nameof(GitHubReleasesTests), Guid.NewGuid().ToString("N"));
+    private readonly bool _originalAllowUnsigned;
 
     public GitHubReleasesTests()
     {
         Directory.CreateDirectory(_directory);
         GitHubBindingStore.TestPathOverride = Path.Combine(_directory, "bindings.json");
         InstallReceipts.TestPathOverride = Path.Combine(_directory, "receipts.json");
+        _originalAllowUnsigned = Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
+        Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, false);
         GitHubBindingStore.Reload();
         GitHubClient.ForgetCached();
     }
@@ -38,6 +41,7 @@ public sealed class GitHubReleasesTests : IDisposable
         GitHubBindingStore.TestPathOverride = null;
         InstallReceipts.TestPathOverride = null;
         GitHubWinGetCache.TestPathOverride = null;
+        Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, _originalAllowUnsigned);
         GitHubBindingStore.Reload();
         GitHubClient.HandlerFactory = null;
         GitHubClient.ForgetCached();
@@ -1522,18 +1526,17 @@ public sealed class GitHubReleasesTests : IDisposable
         GitHubOperationHelper helper = new(manager);
         Package package = new("Filee", binding.PackageId, "2.7.0", "2.8.0", manager.SourceFor(binding), manager);
 
-        // Without the WinGet switches the custom installer cannot be run silently, and the user is
-        // told how to provide them.
+        // Without WinGet switches the custom installer cannot be run silently, so it is opened
+        // with its regular wizard for the user to finish by hand.
         GitHubOperationHelper.WinGetSilentSwitchesLookup = (_, _) => null;
-        InvalidDataException unknown = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
-        Assert.Equal(
-            CoreTools.Translate(
-                "UniGetUI does not know how to run {0} silently. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and write its silent switches under silent install arguments, then try again.",
-                "Filee-2.8.0-win-Setup.exe"),
-            unknown.Message);
-        Assert.StartsWith("The downloaded installer could not be read", unknown.InnerException!.Message);
-        Assert.Empty(started);
+        List<string> manualLog = [];
+        OperationVeredict? manual = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            manualLog.Add, _ => { }, CancellationToken.None);
+        Assert.Equal(OperationVeredict.Success, manual);
+        InstallerProcess manualProcess = Assert.Single(started);
+        Assert.Equal("", manualProcess.Arguments);
+        Assert.Contains(manualLog, line => line.Contains("Opening the installer") && line.Contains("completed manually"));
+        started.Clear();
 
         // WinGet's manifest says how to run this installer, so the pipeline uses those switches.
         GitHubOperationHelper.WinGetSilentSwitchesLookup = (id, url) =>
@@ -1547,6 +1550,48 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Equal("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", process.Arguments);
         Assert.EndsWith("Tool-Setup-2.0.0.exe", process.FileName);
         Assert.Contains(log, line => line.Contains("WinGet manifest") && line.Contains("/VERYSILENT"));
+    }
+
+    [Fact]
+    public async Task TheGitHubInstallPipelineOpensTheInstallerWhenTheSilentInstallFails()
+    {
+        byte[] installer = InnoInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.0.0", "Tool-Setup-2.0.0.exe", server, installer)]));
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.UninstallKey = "{TOOL}";
+            b.UninstallPerMachine = false;
+            b.Scope = "user";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(started.Count == 1 ? 1 : 0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(0, "Example Corp");
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+        List<string> log = [];
+
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        Assert.Equal(2, started.Count);
+        Assert.Equal(InstallerKinds.InstallArguments(InstallerKind.Inno), started[0].Arguments);
+        Assert.Equal("", started[1].Arguments);
+        Assert.Contains(log, line => line.Contains("exit code 1") && line.Contains("Opening the installer"));
+        Assert.Contains(log, line => line.Contains("manual installation of Tool finished"));
     }
 
     [Fact]

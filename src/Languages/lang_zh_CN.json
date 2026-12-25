@@ -3339,6 +3339,5 @@
   "Bound {0} repositories. {1} could not be bound: {2}; and {3} more, mostly: {4}": "已绑定 {0} 个仓库，{1} 个未能绑定：{2}；另有 {3} 个未绑定，主要原因：{4}",
   "This release only offers builds for older Windows versions (such as Windows 7 or 8), which UniGetUI does not support.": "该发行版仅提供面向旧版 Windows（如 Windows 7 或 8）的安装包，UniGetUI 不支持这些系统。",
   "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, allow unsigned installers on the GitHub Releases settings page (or enable \"Allow unsigned installers\" on this binding), then try again.": "{0} 没有受信任的数字签名，UniGetUI 不会运行它。如果你信任该来源，请在 GitHub 发行版设置页开启“允许未签名的安装包”，或编辑这条绑定并勾选“允许未签名的安装包（跳过 Authenticode 检查）”，然后重试。",
-  "UniGetUI does not know how to run {0} silently. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and write its silent switches under silent install arguments, then try again.": "UniGetUI 不知道如何静默运行 {0}。如果你信任该来源，请打开 设置 → GitHub 发行版 → 管理仓库…，编辑这条绑定并在“静默安装参数”中填写它的静默安装参数，保存后重试。",
   "Allow unsigned installers for every GitHub Releases binding (skip the Authenticode check)": "为所有 GitHub 发行版绑定允许未签名的安装包（跳过 Authenticode 检查）"
 }
