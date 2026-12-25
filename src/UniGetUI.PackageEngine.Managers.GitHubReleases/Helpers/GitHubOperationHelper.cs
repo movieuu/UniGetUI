@@ -1,3 +1,4 @@
+using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine.Classes.Manager.BaseProviders;
 using UniGetUI.PackageEngine.Enums;
@@ -67,14 +68,15 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
             item = item with { Details = item.Details with { InstallArguments = switches } };
         }
         OperationVeredict verdict;
+        bool allowUnsigned = binding.AllowUnsigned || Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
         try
         {
-            verdict = await WinInstallerRunner.InstallAsync(item, binding.AllowUnsigned, log, progress, cancellationToken, adoptStagedIdentity: true);
+            verdict = await WinInstallerRunner.InstallAsync(item, allowUnsigned, log, progress, cancellationToken, adoptStagedIdentity: true);
         }
-        catch (InvalidDataException ex) when (!binding.AllowUnsigned && IsUntrustedInstaller(ex))
+        catch (InvalidDataException ex) when (!allowUnsigned && IsUntrustedInstaller(ex))
         {
             throw new InvalidDataException(CoreTools.Translate(
-                "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and enable \"Allow unsigned installers (skip the Authenticode check)\", then try again.",
+                "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, allow unsigned installers on the GitHub Releases settings page (or enable \"Allow unsigned installers\" on this binding), then try again.",
                 entry.Asset.Name), ex);
         }
         catch (InvalidDataException ex) when (IsUnreadableInstaller(ex))

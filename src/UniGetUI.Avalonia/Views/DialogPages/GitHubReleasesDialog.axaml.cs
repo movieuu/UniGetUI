@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
 using UniGetUI.Core.Logging;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine;
@@ -443,7 +444,9 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         edit.Click += async (_, _) =>
         {
             LoadIntoForm(binding);
+            ShowForm();
             await CheckAsync();
+            ShowForm();
         };
         Button remove = new() { Content = T("Remove"), Classes = { "secondary-action" }, MinWidth = 70 };
         remove.Click += async (_, _) =>
@@ -499,7 +502,9 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                     _suggestedRepository = captured.Repository;
                     SelectApp(captured.App);
                     RepoBox.Text = "https://github.com/" + captured.Repository;
+                    ShowForm();
                     await CheckAsync();
+                    ShowForm();
                 };
                 Grid row = new() { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"), ColumnSpacing = 8 };
                 row.Children.Add(check);
@@ -748,8 +753,15 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
         InvalidatePreview();
         ClearSearch();
-        FormHeading.Text = T("Edit binding");
+        FormHeading.Text = $"{T("Edit binding")} — {binding.Repository}";
         SaveBindingButton.Content = T("Save changes");
+    }
+
+    // The bind/edit form sits below the suggestion and tracked lists: with many repositories it
+    // is off screen, so clicking Edit or Bind must scroll it into view to show the result.
+    private void ShowForm()
+    {
+        Dispatcher.UIThread.Post(() => FormBorder.BringIntoView(), DispatcherPriority.Loaded);
     }
 
     private void ResetForm()
@@ -1224,7 +1236,9 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 SearchResults.Children.Clear();
                 SearchStatus.Text = "";
                 RepoBox.Text = "https://github.com/" + captured.FullName;
+                ShowForm();
                 await CheckAsync();
+                ShowForm();
             };
             StackPanel text = new() { Spacing = 1 };
             string stars = $"★ {captured.Stars}";

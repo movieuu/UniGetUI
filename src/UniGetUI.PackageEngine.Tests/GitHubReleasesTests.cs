@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine.Enums;
 using UniGetUI.PackageEngine.Interfaces;
@@ -1637,7 +1638,7 @@ public sealed class GitHubReleasesTests : IDisposable
             helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
         Assert.Equal(
             CoreTools.Translate(
-                "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, open Settings → GitHub Releases → Manage repositories, edit this binding and enable \"Allow unsigned installers (skip the Authenticode check)\", then try again.",
+                "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, allow unsigned installers on the GitHub Releases settings page (or enable \"Allow unsigned installers\" on this binding), then try again.",
                 "Tool-Setup-2.0.0.exe"),
             refused.Message);
         Assert.StartsWith("Windows does not trust this installer", refused.InnerException!.Message);
@@ -1650,6 +1651,51 @@ public sealed class GitHubReleasesTests : IDisposable
             _ => { }, _ => { }, CancellationToken.None);
         Assert.Equal(OperationVeredict.Success, verdict);
         Assert.Equal(InstallerKinds.InstallArguments(InstallerKind.Inno), Assert.Single(started).Arguments);
+    }
+
+    [Fact]
+    public async Task TheGitHubGlobalUnsignedSettingAllowsUnsignedInstallers()
+    {
+        byte[] installer = InnoInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.0.0", "Tool-Setup-2.0.0.exe", server, installer)]));
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "debpalash/VoiceStudio";
+            b.Name = "VoiceStudio";
+            b.UninstallKey = "{VOICE}";
+            b.UninstallPerMachine = true;
+            b.Scope = "machine";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{VOICE}", "VoiceStudio", "2.0.0", perMachine: true)];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("VoiceStudio", binding.PackageId, "1.0.0", "2.0.0", manager.SourceFor(binding), manager);
+
+        bool original = Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
+        Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, true);
+        try
+        {
+            OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+                _ => { }, _ => { }, CancellationToken.None);
+            Assert.Equal(OperationVeredict.Success, verdict);
+            Assert.Equal(InstallerKinds.InstallArguments(InstallerKind.Inno), Assert.Single(started).Arguments);
+        }
+        finally
+        {
+            Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, original);
+        }
     }
 
     [Fact]
