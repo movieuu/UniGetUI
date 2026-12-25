@@ -274,6 +274,150 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Null(AssetMatcher.Select(assets, exact));
     }
 
+    [Theory]
+    [InlineData("clash-party-win7-2.0.6-x64-setup.exe")]
+    [InlineData("app-Windows7-x64.exe")]
+    [InlineData("app-windows-7-x64.exe")]
+    [InlineData("app-win_7_x64.exe")]
+    [InlineData("app-win 7 setup.exe")]
+    [InlineData("app-win8-x64.exe")]
+    [InlineData("app-Windows-8.1-x64.exe")]
+    [InlineData("app-win81-x64.exe")]
+    [InlineData("app-winxp-x86.exe")]
+    [InlineData("app-Windows-XP.exe")]
+    [InlineData("app-winvista-x64.exe")]
+    [InlineData("app-Windows-Vista-x64.exe")]
+    [InlineData("app-win2000.exe")]
+    [InlineData("app-win9x.exe")]
+    public void RecognizesLegacyWindowsBuilds(string name)
+    {
+        Assert.True(AssetMatcher.IsLegacyWindows(name), name);
+    }
+
+    [Theory]
+    [InlineData("clash-party-windows-2.0.6-x64-setup.exe")]
+    [InlineData("app-win10-x64.exe")]
+    [InlineData("app-win11-x64.exe")]
+    [InlineData("app-windows10-x64.exe")]
+    [InlineData("app-win32-x64.exe")]
+    [InlineData("app-win64-x64.exe")]
+    [InlineData("app-windows-x64.exe")]
+    [InlineData("app-windows-7zip.exe")]
+    [InlineData("app-2018-windows-x64.exe")]
+    public void DoesNotTreatModernOrGenericWindowsBuildsAsLegacy(string name)
+    {
+        Assert.False(AssetMatcher.IsLegacyWindows(name), name);
+    }
+
+    [Fact]
+    public void ClashPartyStyleReleasePicksTheRegularWindowsBuildNotTheWindows7One()
+    {
+        // The Windows files of mihomo-party-org/clash-party v2.0.6: the regular build is called
+        // "windows", the legacy build is called "win7", and there is no "win10" asset at all.
+        ReleaseAsset[] assets =
+        [
+            Asset("clash-party-win7-2.0.6-ia32-portable.7z"),
+            Asset("clash-party-win7-2.0.6-ia32-setup.exe"),
+            Asset("clash-party-win7-2.0.6-x64-portable.7z"),
+            Asset("clash-party-win7-2.0.6-x64-setup.exe"),
+            Asset("clash-party-windows-2.0.6-arm64-portable.7z"),
+            Asset("clash-party-windows-2.0.6-arm64-setup.exe"),
+            Asset("clash-party-windows-2.0.6-ia32-portable.7z"),
+            Asset("clash-party-windows-2.0.6-ia32-setup.exe"),
+            Asset("clash-party-windows-2.0.6-x64-portable.7z"),
+            Asset("clash-party-windows-2.0.6-x64-setup.exe"),
+        ];
+        ReleaseAsset[] reversed = assets.Reverse().ToArray();
+
+        Assert.Equal("clash-party-windows-2.0.6-x64-setup.exe", AssetMatcher.ForPlatform(assets, "x86_64")!.Name);
+        Assert.Equal("clash-party-windows-2.0.6-x64-setup.exe", AssetMatcher.ForPlatform(reversed, "x86_64")!.Name);
+        Assert.Equal("clash-party-windows-2.0.6-ia32-setup.exe", AssetMatcher.ForPlatform(assets, "x86")!.Name);
+        Assert.Equal("clash-party-windows-2.0.6-arm64-setup.exe", AssetMatcher.ForPlatform(assets, "aarch64")!.Name);
+
+        Assert.Equal(["clash-party-windows-2.0.6-x64-setup.exe"],
+            AssetMatcher.WindowsInstallers(assets, "x86_64").Select(asset => asset.Name).ToArray());
+        Assert.Equal(["clash-party-win7-2.0.6-x64-setup.exe"],
+            AssetMatcher.LegacyWindowsInstallers(assets, "x86_64").Select(asset => asset.Name).ToArray());
+
+        GitHubBinding binding = Binding(b => b.Repository = "mihomo-party-org/clash-party");
+        GitHubFeedEntry entry = GitHubFeed.Resolve(binding, [Release("v2.0.6", assets: assets.Select(asset => asset.Name).ToArray())]);
+        Assert.True(entry.Installable);
+        Assert.Null(entry.Problem);
+        Assert.Equal("clash-party-windows-2.0.6-x64-setup.exe", entry.Asset!.Name);
+    }
+
+    [Fact]
+    public void PreviewForClashPartySelectsTheRegularWindowsBuildAndHidesTheWindows7One()
+    {
+        GitHubClient.ForgetCached();
+        GitHubClient.HandlerFactory = () => new StubHandler(request =>
+        {
+            string url = request.RequestUri!.AbsoluteUri;
+            if (url.Contains("/releases", StringComparison.Ordinal))
+            {
+                return JsonResponse([Release("v2.0.6", assets:
+                [
+                    "clash-party-win7-2.0.6-x64-setup.exe",
+                    "clash-party-windows-2.0.6-x64-setup.exe",
+                    "clash-party-windows-2.0.6-arm64-setup.exe",
+                    "clash-party-linux-2.0.6-x64.tar.gz",
+                    "clash-party-macos-2.0.6-x64.pkg",
+                ])]);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"full_name":"mihomo-party-org/clash-party","default_branch":"main"}""", Encoding.UTF8, "application/json"),
+            };
+        });
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        GitHubBindingPreview preview = manager.Preview(
+            Binding(b => b.Repository = "mihomo-party-org/clash-party"), forceRefresh: true);
+        Assert.True(preview.Ok);
+        Assert.Null(preview.Error);
+        Assert.Null(preview.Problem);
+        Assert.Equal("clash-party-windows-2.0.6-x64-setup.exe", preview.SelectedAsset!.Name);
+        Assert.Equal(["clash-party-windows-2.0.6-x64-setup.exe"],
+            preview.WindowsAssets.Select(asset => asset.Name).ToArray());
+    }
+
+    [Fact]
+    public void ARegexRuleMatchingBothLegacyAndRegularBuildsStillPrefersTheRegularOne()
+    {
+        ReleaseAsset[] assets =
+        [
+            Asset("Tool-1.0-win7-x64-setup.exe"),
+            Asset("Tool-1.0-windows-x64-setup.exe"),
+        ];
+        GitHubBinding regex = Binding(b => { b.AssetPattern = "setup\\.exe$"; b.AssetPatternMode = "regex"; });
+        Assert.Equal("Tool-1.0-windows-x64-setup.exe", AssetMatcher.Select(assets, regex)!.Name);
+        Assert.Equal("Tool-1.0-windows-x64-setup.exe", AssetMatcher.Select(assets.Reverse().ToArray(), regex)!.Name);
+
+        // A rule that names the legacy build explicitly is still honoured.
+        GitHubBinding exact = Binding(b => { b.AssetPattern = "Tool-1.0-win7-x64-setup.exe"; b.AssetPatternMode = "exact"; });
+        Assert.Equal("Tool-1.0-win7-x64-setup.exe", AssetMatcher.Select(assets, exact)!.Name);
+    }
+
+    [Fact]
+    public void AReleaseWithOnlyLegacyWindowsBuildsExplainsWhyNothingWasSelected()
+    {
+        GitHubRelease release = Release("v2.0.0", assets: ["Tool-win7-x64-setup.exe", "Tool-win7-x64-portable.7z"]);
+        GitHubFeedEntry entry = GitHubFeed.Resolve(Binding(), [release]);
+        Assert.False(entry.Installable);
+        Assert.Null(entry.Error);
+        Assert.Null(entry.Asset);
+        Assert.Equal(
+            CoreTools.Translate("This release only offers builds for older Windows versions (such as Windows 7 or 8), which UniGetUI does not support."),
+            entry.Problem);
+
+        GitHubFeedEntry extension = GitHubFeed.Resolve(Binding(b => b.AssetExtension = ".exe"), [release]);
+        Assert.False(extension.Installable);
+        Assert.Equal(entry.Problem, extension.Problem);
+
+        Assert.Null(AssetMatcher.ForExtension([Asset("Tool-win7-x64-setup.exe")], ".exe", "x86_64"));
+    }
+
     [Fact]
     public void PreferredExtensionOverridesTheDefaultFormatRank()
     {

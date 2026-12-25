@@ -108,9 +108,14 @@ internal static class GitHubFeed
         ReleaseAsset? asset = AssetMatcher.Select(assets, binding);
         if (asset is null)
         {
+            string architecture = AssetMatcher.ResolveArchitecture(binding.Architecture);
             string problem;
             if (!string.IsNullOrWhiteSpace(binding.AssetPattern))
                 problem = CoreTools.Translate("No asset matches the pattern \"{0}\". Pick another one in the binding.", binding.AssetPattern);
+            else if (AssetMatcher.WindowsInstallers(assets, architecture).Count == 0
+                && AssetMatcher.LegacyWindowsInstallers(assets, architecture).Count > 0)
+                problem = CoreTools.Translate(
+                    "This release only offers builds for older Windows versions (such as Windows 7 or 8), which UniGetUI does not support.");
             else if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
                 problem = CoreTools.Translate("No asset with the extension {0} matches this computer. Pick another one in the binding.", binding.AssetExtension);
             else if (assets.Any(candidate => candidate.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))

@@ -25,7 +25,7 @@ public static class AssetMatcher
     {
         ["x86_64"] = ["x86_64", "amd64", "x64"],
         ["aarch64"] = ["aarch64", "arm64", "armv8"],
-        ["x86"] = ["i386", "i686", "x86"],
+        ["x86"] = ["i386", "i686", "x86", "ia32"],
         ["arm"] = ["armv7", "armhf", "arm"],
     };
 
@@ -46,6 +46,14 @@ public static class AssetMatcher
 
     private static readonly Regex ForeignOsKeyword = WordBoundary(
         OsKeywords.Where(pair => pair.Key != Windows).SelectMany(pair => pair.Value));
+
+    // Assets built for Windows versions UniGetUI does not run on. Projects that still ship such
+    // builds tag them explicitly ("win7", "Windows 7", "win8.1", "winxp"...) while the regular
+    // Windows 10/11 build usually carries no version word at all, so these words mark an asset as
+    // legacy. "win32", "win64", "win10" and "win11" are not legacy markers.
+    private static readonly Regex LegacyWindowsPattern = new(
+        @"(?:^|[^a-z0-9])(?:win|windows)[\s._-]?(?:7|8(?:\.1|1)?|xp|vista|2000|98|95|9x|me)(?![a-z0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     // A version-like token inside an asset name: "1.2.3", "0.103.3551.0", "2", "v3.1".
     // Architecture tokens such as "x64", "win64" or "x86_64" are not matched because their digits
@@ -74,6 +82,13 @@ public static class AssetMatcher
 
     /// <summary>Whether an asset name states an operating system other than Windows.</summary>
     public static bool IsForeignPlatform(string name) => ForeignOsKeyword.IsMatch(name);
+
+    /// <summary>
+    /// Whether an asset name states an old Windows version (Windows 7, 8, 8.1, XP, Vista, 2000...).
+    /// The regular Windows 10/11 build of a project is usually just "windows" or has no version
+    /// word, so legacy builds are never picked automatically while a modern build exists.
+    /// </summary>
+    public static bool IsLegacyWindows(string name) => LegacyWindowsPattern.IsMatch(name);
 
     /// <summary>
     /// Builds a stable regular expression that keeps selecting the same asset variant (same
@@ -186,7 +201,7 @@ public static class AssetMatcher
         {
             string name = asset.Name.ToLowerInvariant();
             int extensionRank = Array.FindIndex(WindowsFormats, extension => name.EndsWith(extension, StringComparison.Ordinal));
-            if (extensionRank < 0 || foreignKeyword.IsMatch(name) || !ArchitectureMatches(name, aliases))
+            if (extensionRank < 0 || foreignKeyword.IsMatch(name) || IsLegacyWindows(name) || !ArchitectureMatches(name, aliases))
                 continue;
             int preferenceRank = preferred is not null && name.EndsWith(preferred, StringComparison.Ordinal) ? 0 : 1;
             int specificity = Mentions(name, AllArchitectureAliases).Length > 0 ? 0 : 1;
@@ -212,7 +227,7 @@ public static class AssetMatcher
         foreach (ReleaseAsset asset in assets)
         {
             string name = asset.Name.ToLowerInvariant();
-            if (!platformKeyword.IsMatch(name) || foreignKeyword.IsMatch(name) || !ArchitectureMatches(name, aliases))
+            if (!platformKeyword.IsMatch(name) || foreignKeyword.IsMatch(name) || IsLegacyWindows(name) || !ArchitectureMatches(name, aliases))
                 continue;
             keywordCandidates.Add((asset, Mentions(name, AllArchitectureAliases).Length > 0 ? 0 : 1));
         }
@@ -224,7 +239,8 @@ public static class AssetMatcher
 
         if (assets.Count == 1 && !ExtensionPattern.IsMatch(assets[0].Name)
             && ArchitectureMatches(assets[0].Name.ToLowerInvariant(), aliases)
-            && !foreignKeyword.IsMatch(assets[0].Name.ToLowerInvariant()))
+            && !foreignKeyword.IsMatch(assets[0].Name.ToLowerInvariant())
+            && !IsLegacyWindows(assets[0].Name))
             return assets[0];
 
         return null;
@@ -247,7 +263,7 @@ public static class AssetMatcher
         foreach (ReleaseAsset asset in assets)
         {
             string name = asset.Name.ToLowerInvariant();
-            if (!name.EndsWith(normalized, StringComparison.Ordinal) || IsForeignPlatform(asset.Name))
+            if (!name.EndsWith(normalized, StringComparison.Ordinal) || IsForeignPlatform(asset.Name) || IsLegacyWindows(asset.Name))
                 continue;
             string[] mentioned = Mentions(name, AllArchitectureAliases);
             bool matches = aliases.Any(mentioned.Contains);
@@ -312,10 +328,19 @@ public static class AssetMatcher
         }).ToArray();
 
         ReleaseAsset[] matched = Matches(expression);
-        if (matched.Length > 0)
-            return matched;
-        Regex? fallback = FallbackPattern(pattern, mode);
-        return fallback is null ? [] : Matches(fallback);
+        if (matched.Length == 0)
+        {
+            Regex? fallback = FallbackPattern(pattern, mode);
+            return fallback is null ? [] : Matches(fallback);
+        }
+        // A broad rule can match both the regular and a legacy build: keep preferring the regular one.
+        if (matched.Length > 1)
+        {
+            ReleaseAsset[] modern = matched.Where(asset => !IsLegacyWindows(asset.Name)).ToArray();
+            if (modern.Length > 0)
+                return modern;
+        }
+        return matched;
     }
 
     public static ReleaseAsset? ForPattern(
@@ -342,12 +367,27 @@ public static class AssetMatcher
 
     /// <summary>
     /// Every Windows installer asset of a release that fits the given architecture and does not
-    /// name another operating system, for the binding dialog's asset picker.
+    /// name another operating system or an old Windows version, for the binding dialog's asset
+    /// picker.
     /// </summary>
     public static IReadOnlyList<ReleaseAsset> WindowsInstallers(IReadOnlyList<ReleaseAsset> assets, string? architecture = null)
     {
         string resolved = ResolveArchitecture(architecture);
         return assets.Where(asset => IsSupportedInstaller(asset.Name)
+            && !IsForeignPlatform(asset.Name)
+            && !IsLegacyWindows(asset.Name)
+            && AssetMatchesArchitecture(asset.Name, resolved)).ToArray();
+    }
+
+    /// <summary>
+    /// The Windows installers of a release that are built for an old Windows version (7, 8, 8.1,
+    /// XP, Vista...) and fit the given architecture, so callers can explain why nothing was picked.
+    /// </summary>
+    public static IReadOnlyList<ReleaseAsset> LegacyWindowsInstallers(IReadOnlyList<ReleaseAsset> assets, string? architecture = null)
+    {
+        string resolved = ResolveArchitecture(architecture);
+        return assets.Where(asset => IsSupportedInstaller(asset.Name)
+            && IsLegacyWindows(asset.Name)
             && !IsForeignPlatform(asset.Name)
             && AssetMatchesArchitecture(asset.Name, resolved)).ToArray();
     }
