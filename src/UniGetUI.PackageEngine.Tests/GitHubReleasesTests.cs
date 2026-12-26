@@ -23,15 +23,19 @@ namespace UniGetUI.PackageEngine.Tests;
 public sealed class GitHubReleasesTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), nameof(GitHubReleasesTests), Guid.NewGuid().ToString("N"));
-    private readonly bool _originalAllowUnsigned;
+    private readonly Func<bool> _originalGlobalAllowUnsigned;
 
     public GitHubReleasesTests()
     {
         Directory.CreateDirectory(_directory);
         GitHubBindingStore.TestPathOverride = Path.Combine(_directory, "bindings.json");
         InstallReceipts.TestPathOverride = Path.Combine(_directory, "receipts.json");
-        _originalAllowUnsigned = Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
-        Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, false);
+        // The global unsigned switch is stubbed instead of written through Settings.Set: the
+        // settings files live in a process-wide directory override shared with parallel test
+        // classes, so a test that toggled the real key could delete or recreate the user's own
+        // Configuration\GitHubReleasesAllowUnsigned marker.
+        _originalGlobalAllowUnsigned = GitHubOperationHelper.GlobalAllowUnsigned;
+        GitHubOperationHelper.GlobalAllowUnsigned = () => false;
         GitHubBindingStore.Reload();
         GitHubClient.ForgetCached();
     }
@@ -41,7 +45,7 @@ public sealed class GitHubReleasesTests : IDisposable
         GitHubBindingStore.TestPathOverride = null;
         InstallReceipts.TestPathOverride = null;
         GitHubWinGetCache.TestPathOverride = null;
-        Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, _originalAllowUnsigned);
+        GitHubOperationHelper.GlobalAllowUnsigned = _originalGlobalAllowUnsigned;
         GitHubBindingStore.Reload();
         GitHubClient.HandlerFactory = null;
         GitHubClient.ForgetCached();
@@ -1728,8 +1732,10 @@ public sealed class GitHubReleasesTests : IDisposable
         GitHubOperationHelper helper = new(manager);
         Package package = new("VoiceStudio", binding.PackageId, "1.0.0", "2.0.0", manager.SourceFor(binding), manager);
 
-        bool original = Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
-        Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, true);
+        // The global switch is read from Settings.K.GitHubReleasesAllowUnsigned by default; the
+        // test stubs that read instead of writing the real user configuration file.
+        Assert.Equal("GitHubReleasesAllowUnsigned", Settings.ResolveKey(Settings.K.GitHubReleasesAllowUnsigned));
+        GitHubOperationHelper.GlobalAllowUnsigned = () => true;
         try
         {
             OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
@@ -1739,8 +1745,100 @@ public sealed class GitHubReleasesTests : IDisposable
         }
         finally
         {
-            Settings.Set(Settings.K.GitHubReleasesAllowUnsigned, original);
+            GitHubOperationHelper.GlobalAllowUnsigned = () => false;
         }
+    }
+
+    [Fact]
+    public async Task AnUnsignedCustomInstallerIsNotOpenedManuallyWhenUnsignedIsNotAllowed()
+    {
+        byte[] installer = CustomInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.8.0", "Filee-2.8.0-win-Setup.exe", server, installer)]));
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        GitHubWinGetCache.Save([]);
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "KnifeLemon/Filee";
+            b.Name = "Filee";
+            b.UninstallKey = "{FILEE}_is1";
+            b.UninstallPerMachine = true;
+            b.Scope = "machine";
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        // Unsigned, a custom installer that cannot be read silently, no WinGet switches and both
+        // unsigned switches off: the identity failure must not open the wizard before the
+        // signature check has run.
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+        GitHubOperationHelper.WinGetSilentSwitchesLookup = (_, _) => null;
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Filee", binding.PackageId, "2.7.0", "2.8.0", manager.SourceFor(binding), manager);
+
+        InvalidDataException refused = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
+
+        Assert.Equal(
+            CoreTools.Translate(
+                "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, allow unsigned installers on the GitHub Releases settings page (or enable \"Allow unsigned installers\" on this binding), then try again.",
+                "Filee-2.8.0-win-Setup.exe"),
+            refused.Message);
+        Assert.StartsWith(WinInstallerRunner.UntrustedInstallerMessagePrefix, refused.InnerException!.Message);
+        Assert.Empty(started);
+    }
+
+    [Fact]
+    public async Task AnUnsignedCustomInstallerIsOpenedManuallyOnceUnsignedIsAllowed()
+    {
+        byte[] installer = CustomInstaller();
+        using var server = new StaticFileServer(installer);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ =>
+            JsonResponse([ServerRelease("v2.8.0", "Filee-2.8.0-win-Setup.exe", server, installer)]));
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        GitHubWinGetCache.Save([]);
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "KnifeLemon/Filee";
+            b.Name = "Filee";
+            b.UninstallKey = "{FILEE}_is1";
+            b.UninstallPerMachine = true;
+            b.Scope = "machine";
+            b.AllowUnsigned = true;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [Entry("{FILEE}_is1", "Filee", "2.8.0", perMachine: true)];
+        List<InstallerProcess> started = [];
+        WinInstallerRunner.IsAdministrator = () => true;
+        WinInstallerRunner.RunProcess = process =>
+        {
+            started.Add(process);
+            return Task.FromResult(0);
+        };
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+        GitHubOperationHelper.WinGetSilentSwitchesLookup = (_, _) => null;
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Filee", binding.PackageId, "2.7.0", "2.8.0", manager.SourceFor(binding), manager);
+        List<string> log = [];
+
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        InstallerProcess process = Assert.Single(started);
+        Assert.Equal("", process.Arguments);
+        Assert.Contains(log, line => line.Contains("Opening the installer") && line.Contains("completed manually"));
     }
 
     [Fact]

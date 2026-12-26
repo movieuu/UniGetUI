@@ -568,6 +568,64 @@ public sealed class WinInstallerTests : IDisposable
     }
 
     [Fact]
+    public async Task AnUnsignedCustomInstallerIsNotOpenedForManualInstallation()
+    {
+        byte[] payload = File.ReadAllBytes(Cmd);
+        FeedStaging.HandlerFactory = () => new StubHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) });
+        var item = new WinFeedItem("Tool", "Tool", "2.0.0", new Uri("https://example.test/Tool-Setup-2.0.0.exe"),
+            null, payload.Length, [], null, new InstallerDetails(InstallerKind.Exe));
+        // The identity of this installer cannot be read (so the silent run would fall back to the
+        // wizard); the signature check must still refuse it before any process is started.
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+        var log = new List<string>();
+
+        InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            WinInstallerRunner.InstallAsync(item, false, log.Add, _ => { }, CancellationToken.None,
+                adoptStagedIdentity: true, manualFallback: true));
+
+        Assert.StartsWith(WinInstallerRunner.UntrustedInstallerMessagePrefix, error.Message);
+        Assert.DoesNotContain(log, line => line.Contains("Opening the installer"));
+        Assert.Empty(_started);
+    }
+
+    [Fact]
+    public async Task AnUnsignedCustomInstallerIsOpenedForManualInstallationOnceAllowed()
+    {
+        byte[] payload = File.ReadAllBytes(Cmd);
+        FeedStaging.HandlerFactory = () => new StubHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) });
+        var item = new WinFeedItem("Tool", "Tool", "2.0.0", new Uri("https://example.test/Tool-Setup-2.0.0.exe"),
+            null, payload.Length, [], null, new InstallerDetails(InstallerKind.Exe));
+        Authenticode.Verify = _ => new SignatureCheck(unchecked((int)0x800B0100), null);
+        var log = new List<string>();
+
+        OperationVeredict verdict = await WinInstallerRunner.InstallAsync(item, true, log.Add, _ => { }, CancellationToken.None,
+            adoptStagedIdentity: true, manualFallback: true);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        Assert.Equal("", Assert.Single(_started).Arguments);
+        Assert.Contains(log, line => line.Contains("Opening the installer") && line.Contains("completed manually"));
+    }
+
+    [Fact]
+    public async Task AHashMismatchIsRefusedBeforeTheManualFallback()
+    {
+        byte[] payload = File.ReadAllBytes(Cmd);
+        FeedStaging.HandlerFactory = () => new StubHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) });
+        var item = new WinFeedItem("Tool", "Tool", "2.0.0", new Uri("https://example.test/Tool-Setup-2.0.0.exe"),
+            new string('0', 64), payload.Length, [], null, new InstallerDetails(InstallerKind.Exe));
+
+        InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            WinInstallerRunner.InstallAsync(item, true, _ => { }, _ => { }, CancellationToken.None,
+                adoptStagedIdentity: true, manualFallback: true));
+
+        Assert.Contains("SHA-256", error.Message);
+        Assert.Empty(_started);
+    }
+
+    [Fact]
     public async Task ATransientDownloadFailureIsRetried()
     {
         byte[] payload = Encoding.UTF8.GetBytes("installer-bytes");

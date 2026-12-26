@@ -18,6 +18,10 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
     /// <summary>Test seam for the WinGet manifest silent-switch lookup.</summary>
     internal static Func<string, string, string?> WinGetSilentSwitchesLookup { get; set; } = WinGetManager.TryGetSilentSwitches;
 
+    /// <summary>Test seam for the global "allow unsigned installers" setting.</summary>
+    internal static Func<bool> GlobalAllowUnsigned { get; set; } =
+        () => Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
+
     public GitHubOperationHelper(GitHubReleases manager)
         : base(manager)
     {
@@ -68,7 +72,7 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
             item = item with { Details = item.Details with { InstallArguments = switches } };
         }
         OperationVeredict verdict;
-        bool allowUnsigned = binding.AllowUnsigned || Settings.Get(Settings.K.GitHubReleasesAllowUnsigned);
+        bool allowUnsigned = binding.AllowUnsigned || GlobalAllowUnsigned();
         try
         {
             // manualFallback: when the automatic installation cannot run (silent switches unknown,

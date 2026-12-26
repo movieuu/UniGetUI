@@ -44,23 +44,22 @@ internal static class WinInstallerRunner
             await FeedStaging.StageAsync(item.Location, item.Size, staged, log, progress, cancellationToken);
             using var held = new FileStream(staged, FileMode.Open, FileAccess.Read, FileShare.Read);
             FeedStaging.VerifyHash(item.Sha256, staged);
+            // The signature is checked before the installer can run in any way, including the
+            // interactive fallback below: a matching hash only proves the file is the asset the
+            // release announced, not that its publisher is trusted.
+            VerifySignature(staged, allowUnsigned, log);
             try
             {
                 if (item.Location.IsFile)
                     VerifyIdentity(item, staged);
                 else if (adoptStagedIdentity)
                     item = AdoptStagedIdentity(item, staged, log);
-                VerifySignature(staged, allowUnsigned, log);
-            }
-            catch (InvalidDataException ex) when (manualFallback && IsUntrustedInstaller(ex))
-            {
-                // An installer whose signature is rejected is never started, not even interactively.
-                throw;
             }
             catch (InvalidDataException ex) when (manualFallback)
             {
-                // The installer is authentic (its hash matched) but UniGetUI cannot run it silently.
-                return await RunManuallyAsync(item, staged, staging, log, progress, ex.Message, cancellationToken);
+                // The installer is authentic (its hash matched and its signature was accepted) but
+                // UniGetUI cannot run it silently; let the user finish it with the regular wizard.
+                return await RunManuallyAsync(item, staged, log, progress, ex.Message, cancellationToken);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -76,7 +75,7 @@ internal static class WinInstallerRunner
                 if (File.Exists(logFile))
                     LogMsiErrors(logFile, log);
                 if (manualFallback)
-                    return await RunManuallyAsync(item, staged, staging, log, progress,
+                    return await RunManuallyAsync(item, staged, log, progress,
                         $"The silent installation failed with exit code {code}.", cancellationToken);
             }
             return verdict;
@@ -89,15 +88,12 @@ internal static class WinInstallerRunner
         }
     }
 
-    private static bool IsUntrustedInstaller(InvalidDataException ex) =>
-        ex.Message.StartsWith(UntrustedInstallerMessagePrefix, StringComparison.Ordinal);
-
     /// <summary>
     /// Runs the already staged (hash-checked, signature-accepted) installer with its regular
     /// wizard instead of the silent switches, so the user can finish the installation by hand
     /// when the automatic installation could not run.
     /// </summary>
-    private static async Task<OperationVeredict> RunManuallyAsync(WinFeedItem item, string staged, string staging,
+    private static async Task<OperationVeredict> RunManuallyAsync(WinFeedItem item, string staged,
         Action<string> log, Action<OperationProgress> progress, string reason, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

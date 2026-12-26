@@ -37,6 +37,10 @@ public sealed class WinGetManagerTests : IDisposable
         "WinGetManagerTests",
         Guid.NewGuid().ToString("N")
     );
+    // Restoring the previous override instead of null keeps a parallel collection's temporary
+    // data directory from being cleared while it is still running.
+    private readonly string? _previousDataDirectory =
+        (string?)typeof(CoreData).GetProperty(nameof(CoreData.TEST_DataDirectoryOverride))!.GetValue(null);
 
     public WinGetManagerTests()
     {
@@ -57,7 +61,7 @@ public sealed class WinGetManagerTests : IDisposable
         NativePackageHandler.Clear();
         WinGetHelper.Instance = null!;
         WinGetPkgOperationHelper.ElevatedPerUserPortablesRefused = false;
-        CoreData.TEST_DataDirectoryOverride = null;
+        CoreData.TEST_DataDirectoryOverride = _previousDataDirectory;
         if (Directory.Exists(_testRoot))
         {
             Directory.Delete(_testRoot, recursive: true);

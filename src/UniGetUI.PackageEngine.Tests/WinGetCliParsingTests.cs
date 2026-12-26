@@ -20,6 +20,10 @@ public sealed class WinGetCliParsingTests : IDisposable
         "WinGetCliParsingTests",
         Guid.NewGuid().ToString("N")
     );
+    // Restoring the previous override instead of null keeps a parallel collection's temporary
+    // data directory from being cleared while it is still running.
+    private readonly string? _previousDataDirectory =
+        (string?)typeof(CoreData).GetProperty(nameof(CoreData.TEST_DataDirectoryOverride))!.GetValue(null);
 
     public WinGetCliParsingTests()
     {
@@ -29,7 +33,7 @@ public sealed class WinGetCliParsingTests : IDisposable
 
     public void Dispose()
     {
-        CoreData.TEST_DataDirectoryOverride = null;
+        CoreData.TEST_DataDirectoryOverride = _previousDataDirectory;
         if (Directory.Exists(_testRoot))
         {
             Directory.Delete(_testRoot, recursive: true);
