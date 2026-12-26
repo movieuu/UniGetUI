@@ -192,9 +192,11 @@ jobs:
             gh release upload $Tag @Assets --repo $Repo --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
           } else {
-            $GhArgs = @("release", "create", $Tag, @Assets, "--repo", $Repo, "--title", "UniGetUI $Version (custom)", "--notes", $Notes)
-            if ($env:DRAFT -eq 'true') { $GhArgs += "--draft" }
-            gh release create @GhArgs
+            if ($env:DRAFT -eq 'true') {
+              gh release create $Tag @Assets --repo $Repo --title "UniGetUI $Version (custom)" --notes $Notes --draft
+            } else {
+              gh release create $Tag @Assets --repo $Repo --title "UniGetUI $Version (custom)" --notes $Notes
+            }
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
 
