@@ -362,7 +362,23 @@ public static class AssetMatcher
         }
         if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
             return ForExtension(assets, binding.AssetExtension, architecture);
-        return ForPlatform(assets, architecture);
+        return ForPlatform(assets, architecture, PreferredExtensionFor(binding));
+    }
+
+    /// <summary>
+    /// The installer format to keep when a release ships both an MSI and an .exe installer.
+    /// An MSI product code ("{GUID}") keeps MSI; an Inno Setup ("..._is1") or NSIS entry keeps
+    /// the .exe installer, and a binding without an installed app keeps the default ranking.
+    /// Installing an MSI over an NSIS/Inno copy (or the other way around) leaves two entries in
+    /// Apps and Features, because neither installer knows how to replace the other family.
+    /// </summary>
+    internal static string? PreferredExtensionFor(GitHubBinding binding)
+    {
+        string key = binding.UninstallKey?.Trim() ?? "";
+        if (key.Length < 3)
+            return null;
+        bool msiProductCode = key[0] == '{' && key[^1] == '}';
+        return msiProductCode ? ".msi" : ".exe";
     }
 
     /// <summary>

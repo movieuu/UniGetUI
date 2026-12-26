@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -50,7 +51,11 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private bool _bindingSelected;
     private bool _updatingBulk;
     private int _bulkSavedCount;
+    private CancellationTokenSource? _autoCheckCts;
     private readonly List<SuggestionRow> _suggestionRows = [];
+
+    // How long the repository box has to stay unchanged before the dialog checks it on its own.
+    private static readonly TimeSpan AutoCheckDelay = TimeSpan.FromMilliseconds(600);
 
     private sealed record SuggestionRow(GitHubSuggestion Suggestion, CheckBox Check, Button Bind);
 
@@ -83,6 +88,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     protected override void OnClosed(EventArgs e)
     {
         _closed = true;
+        CancelAutoCheck();
         base.OnClosed(e);
     }
 
@@ -132,6 +138,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 FillApps();
         };
         RepoBox.TextChanged += (_, _) => OnRepositoryEdited();
+        RepoBox.KeyDown += OnRepositoryKeyDown;
         SelectAllCheck.IsCheckedChanged += (_, _) => OnSelectAllChanged();
         BindSelectedButton.Click += async (_, _) => await BindSelectedAsync();
         SearchButton.Click += async (_, _) => await SearchRepositoriesAsync();
@@ -501,7 +508,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                     _fromSuggestion = true;
                     _suggestedRepository = captured.Repository;
                     SelectApp(captured.App);
-                    RepoBox.Text = "https://github.com/" + captured.Repository;
+                    SetRepositoryText("https://github.com/" + captured.Repository);
                     ShowForm();
                     await CheckAsync();
                     ShowForm();
@@ -708,6 +715,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private void LoadIntoForm(GitHubBinding binding)
     {
+        CancelAutoCheck();
         _editing = binding;
         _fromSuggestion = false;
         _suggestedRepository = null;
@@ -766,6 +774,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private void ResetForm()
     {
+        CancelAutoCheck();
         _editing = null;
         _fromSuggestion = false;
         _suggestedRepository = null;
@@ -823,6 +832,30 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             InvalidatePreview(T("Options changed. Check the repository again before saving."));
     }
 
+    // Sets the repository box without treating the assignment as the user typing: callers that
+    // fill the box themselves run their own check.
+    private void SetRepositoryText(string text)
+    {
+        _updating = true;
+        try
+        {
+            RepoBox.Text = text;
+        }
+        finally
+        {
+            _updating = false;
+        }
+    }
+
+    private async void OnRepositoryKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Return))
+            return;
+        e.Handled = true;
+        CancelAutoCheck();
+        await CheckAsync();
+    }
+
     private void OnRepositoryEdited()
     {
         if (_updating)
@@ -842,6 +875,53 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             FormHeading.Text = T("Bind a repository to an installed app");
             SaveBindingButton.Content = T("Save binding");
         }
+        // A full repository or release address (https://github.com/owner/repo/releases/...)
+        // already names the repository, so check it as soon as the user stops typing instead of
+        // making them press Search or Check. Partial input waits for a complete address.
+        if (!valid
+            || (_preview is not null && string.Equals(_preview.Repository, repository, StringComparison.OrdinalIgnoreCase)))
+        {
+            CancelAutoCheck();
+            return;
+        }
+        ScheduleAutoCheck(repository);
+    }
+
+    private void ScheduleAutoCheck(string repository)
+    {
+        CancelAutoCheck();
+        CancellationTokenSource cts = new();
+        _autoCheckCts = cts;
+        _ = RunAutoCheckAsync(repository, cts);
+    }
+
+    private void CancelAutoCheck()
+    {
+        CancellationTokenSource? cts = _autoCheckCts;
+        _autoCheckCts = null;
+        cts?.Cancel();
+        cts?.Dispose();
+    }
+
+    private async Task RunAutoCheckAsync(string repository, CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(AutoCheckDelay, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        if (_closed || cts.IsCancellationRequested || !ReferenceEquals(_autoCheckCts, cts))
+            return;
+        string input = RepoBox.Text?.Trim() ?? "";
+        if (!GitHubBinding.TryParseRepository(input, out string current)
+            || !string.Equals(current, repository, StringComparison.OrdinalIgnoreCase))
+            return;
+        if (_preview is not null && string.Equals(_preview.Repository, repository, StringComparison.OrdinalIgnoreCase))
+            return;
+        await CheckAsync();
     }
 
     private int _tokenOpSequence;
@@ -939,6 +1019,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
     private async Task CheckAsync()
     {
+        CancelAutoCheck();
         if (Manager is null)
         {
             CheckStatus.Text = T("GitHub Releases is not available.");
@@ -1235,7 +1316,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 SearchResults.IsVisible = false;
                 SearchResults.Children.Clear();
                 SearchStatus.Text = "";
-                RepoBox.Text = "https://github.com/" + captured.FullName;
+                SetRepositoryText("https://github.com/" + captured.FullName);
                 ShowForm();
                 await CheckAsync();
                 ShowForm();

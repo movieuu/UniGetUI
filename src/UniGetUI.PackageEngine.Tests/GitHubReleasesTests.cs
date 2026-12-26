@@ -595,11 +595,39 @@ public sealed class GitHubReleasesTests : IDisposable
     [InlineData("https://github.com/owner/repo", "owner/repo")]
     [InlineData("https://github.com/owner/repo.git", "owner/repo")]
     [InlineData("https://github.com/owner/repo/releases/latest", "owner/repo")]
+    [InlineData("https://github.com/owner/repo/releases/tag/v1.2.3", "owner/repo")]
+    [InlineData("https://github.com/owner/repo/releases/download/v1.2.3/Tool-Setup.exe", "owner/repo")]
+    [InlineData("https://github.com/owner/repo/releases", "owner/repo")]
+    [InlineData("https://github.com/owner/repo/", "owner/repo")]
     [InlineData("github.com/owner/repo", "owner/repo")]
     public void ParsesRepositoryAddresses(string input, string expected)
     {
         Assert.True(GitHubBinding.TryParseRepository(input, out string repository));
         Assert.Equal(expected, repository);
+    }
+
+    [Fact]
+    public void PrefersTheInstallerFamilyOfTheInstalledApp()
+    {
+        ReleaseAsset[] assets = [Asset("Tool_1.2.0_x64_en-US.msi"), Asset("Tool_1.2.0_x64-setup.exe")];
+
+        // An app installed by the NSIS/Inno installer keeps getting the .exe installer.
+        Assert.Equal("Tool_1.2.0_x64-setup.exe",
+            AssetMatcher.Select(assets, Binding(binding => binding.UninstallKey = "Updainium"))?.Name);
+        Assert.Equal("Tool_1.2.0_x64-setup.exe",
+            AssetMatcher.Select(assets, Binding(binding => binding.UninstallKey = "{F4FEF76C-1AA9-441C-AF7E-D27F58D898D1}_is1"))?.Name);
+
+        // An MSI installation (product code "{GUID}") keeps getting the MSI.
+        Assert.Equal("Tool_1.2.0_x64_en-US.msi",
+            AssetMatcher.Select(assets, Binding(binding => binding.UninstallKey = "{0ECBD30F-8742-49FB-B29C-7C437FD4472F}"))?.Name);
+
+        // Without an installed app, the default ranking (MSI first) still applies.
+        Assert.Equal("Tool_1.2.0_x64_en-US.msi", AssetMatcher.Select(assets, Binding())?.Name);
+
+        // The preference never hides a release that only ships the other family.
+        ReleaseAsset[] onlyExe = [Asset("Tool_1.2.0_x64-setup.exe")];
+        Assert.Equal("Tool_1.2.0_x64-setup.exe",
+            AssetMatcher.Select(onlyExe, Binding(binding => binding.UninstallKey = "{0ECBD30F-8742-49FB-B29C-7C437FD4472F}"))?.Name);
     }
 
     [Theory]
