@@ -1,0 +1,203 @@
+name: Fork Release (unsigned)
+
+# Fork-only release pipeline: builds the win-x64 installer without Devolutions' signing or
+# OneDrive secrets and publishes it as a GitHub Release on this repository.
+# The upstream "Build and Release" workflow stays untouched and is not used here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (required, e.g. 2026.12.0)'
+        required: true
+        type: string
+      draft:
+        description: 'Create the GitHub Release as a draft'
+        required: true
+        type: boolean
+        default: true
+      dry-run:
+        description: 'Dry run: build and upload artifacts only, do not create a Release'
+        required: true
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+  NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
+
+jobs:
+  release:
+    name: Build unsigned x64 installer
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ env.NUGET_PACKAGES }}
+            ${{ env.NUGET_HTTP_CACHE_PATH }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/**/*.csproj', 'src/**/*.props', 'src/**/*.targets', 'src/**/*.sln', 'src/**/*.slnx') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          echo "C:\Program Files (x86)\Inno Setup 6" >> $Env:GITHUB_PATH
+
+      - name: Set version
+        shell: pwsh
+        run: |
+          $Version = $env:RELEASE_VERSION.Trim().TrimStart('v', 'V')
+          if ([string]::IsNullOrWhiteSpace($Version)) { throw "A release version is required." }
+          Write-Host "Building UniGetUI $Version"
+          .\scripts\set-version.ps1 -Version $Version
+
+      - name: Restore dependencies
+        working-directory: src
+        run: dotnet restore UniGetUI.Avalonia/UniGetUI.Avalonia.csproj
+
+      - name: Publish (win-x64 NativeAOT)
+        shell: pwsh
+        run: |
+          $TargetFramework = (
+            dotnet msbuild src/UniGetUI.Avalonia/UniGetUI.Avalonia.csproj `
+              /nologo `
+              -getProperty:TargetFramework `
+              /p:Configuration=Release `
+              /p:Platform=x64 `
+              /p:RuntimeIdentifier=win-x64 |
+              Select-Object -Last 1
+          ).Trim()
+          if ([string]::IsNullOrWhiteSpace($TargetFramework)) { throw "Could not resolve the Avalonia target framework" }
+
+          dotnet publish src/UniGetUI.Avalonia/UniGetUI.Avalonia.csproj `
+            /noLogo `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:RuntimeIdentifier=win-x64 `
+            /p:PublishProfile=Win-x64-NativeAot `
+            /p:UseSharedCompilation=false `
+            /p:BuildInParallel=false `
+            /m:1 `
+            -v m
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
+
+          $PublishDir = "src/UniGetUI.Avalonia/bin/x64/Release/$TargetFramework/win-x64/publish"
+          if (Test-Path "unigetui_bin") { Remove-Item "unigetui_bin" -Recurse -Force }
+          New-Item "unigetui_bin" -ItemType Directory | Out-Null
+          Get-ChildItem $PublishDir | Move-Item -Destination "unigetui_bin" -Force
+
+          foreach ($Required in 'UniGetUI.exe', 'uniget.exe', 'Assets/Utilities/UniGetUI.PolicyElevator.exe') {
+            if (-not (Test-Path -LiteralPath "unigetui_bin/$Required" -PathType Leaf)) {
+              throw "$Required was not staged into unigetui_bin"
+            }
+          }
+
+          $PdbsToRemove = Get-ChildItem "unigetui_bin" -Filter "*.pdb" -File -Recurse | Where-Object { $_.Length -gt 1MB }
+          if ($PdbsToRemove.Count -gt 0) {
+            $PdbsToRemove | Remove-Item -Force
+            Write-Host "Removed $($PdbsToRemove.Count) oversized PDBs."
+          }
+
+      - name: Generate third-party notices
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $Version = $env:RELEASE_VERSION.Trim().TrimStart('v', 'V')
+          ./scripts/generate-third-party-notices.ps1 `
+            -PublishDir unigetui_bin `
+            -RuntimeIdentifier 'win-x64' `
+            -Version $Version
+
+      - name: Require third-party notices
+        shell: pwsh
+        run: |
+          foreach ($File in 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.json') {
+            if (-not (Test-Path -LiteralPath "unigetui_bin/$File" -PathType Leaf)) {
+              throw "$File was not generated into unigetui_bin."
+            }
+          }
+
+      - name: Prepare installer
+        shell: pwsh
+        run: |
+          New-Item output -ItemType Directory -Force | Out-Null
+          .\scripts\refresh-integrity-tree.ps1 -Path $PWD/unigetui_bin -FailOnUnexpectedFiles
+
+      - name: Build unsigned installer
+        shell: pwsh
+        run: |
+          ISCC.exe /DUnsignedInstaller /FUniGetUI.Installer.x64 /Ooutput UniGetUI.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          if (-not (Test-Path -LiteralPath "output/UniGetUI.Installer.x64.exe" -PathType Leaf)) {
+            throw "The installer was not produced at output/UniGetUI.Installer.x64.exe"
+          }
+
+      - name: Stage portable zip
+        shell: pwsh
+        run: |
+          .\scripts\refresh-integrity-tree.ps1 -Path $PWD/unigetui_bin -FailOnUnexpectedFiles
+          Compress-Archive -Path "unigetui_bin/*" -DestinationPath "output/UniGetUI.x64.zip" -CompressionLevel Optimal
+          Compress-Archive -Path "InstallerExtras/ForceUniGetUIPortable" -DestinationPath "output/UniGetUI.x64.zip" -Update
+          Get-ChildItem output | Format-Table Name, Length -AutoSize
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: UniGetUI-fork-win-x64
+          if-no-files-found: error
+          path: |
+            output/UniGetUI.Installer.x64.exe
+            output/UniGetUI.x64.zip
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.dry-run }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          $Version = $env:RELEASE_VERSION.Trim().TrimStart('v', 'V')
+          $Tag = "v$Version"
+          $Repo = "${{ github.repository }}"
+          $Assets = @("output/UniGetUI.Installer.x64.exe", "output/UniGetUI.x64.zip")
+          $Notes = "Custom UniGetUI build from $Repo at ${{ github.sha }}.`n`nIncludes the GitHub Releases update source and the updates-list deduplication.`nThe installer is unsigned: Windows may warn about an unknown publisher."
+
+          gh release view $Tag --repo $Repo --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $Tag already exists; uploading assets with --clobber."
+            gh release upload $Tag @Assets --repo $Repo --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+            $GhArgs = @("release", "create", $Tag, @Assets, "--repo", $Repo, "--title", "UniGetUI $Version (custom)", "--notes", $Notes)
+            if ($env:DRAFT -eq 'true') { $GhArgs += "--draft" }
+            gh release create @GhArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
+
+      - name: Cleanup
+        if: always()
+        shell: pwsh
+        run: Remove-Item "unigetui_bin" -Recurse -Force -ErrorAction SilentlyContinue
