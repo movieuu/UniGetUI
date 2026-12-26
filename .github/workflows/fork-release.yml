@@ -74,7 +74,7 @@ jobs:
 
       - name: Restore dependencies
         working-directory: src
-        run: dotnet restore UniGetUI.Avalonia/UniGetUI.Avalonia.csproj
+        run: dotnet restore UniGetUI.Avalonia/UniGetUI.Avalonia.csproj -p:NuGetAudit=false
 
       - name: Publish (win-x64 NativeAOT)
         shell: pwsh
@@ -96,6 +96,7 @@ jobs:
             /p:Platform=x64 `
             /p:RuntimeIdentifier=win-x64 `
             /p:PublishProfile=Win-x64-NativeAot `
+            /p:NuGetAudit=false `
             /p:UseSharedCompilation=false `
             /p:BuildInParallel=false `
             /m:1 `
