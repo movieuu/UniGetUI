@@ -225,6 +225,99 @@ namespace UniGetUI.PackageEngine.PackageLoader
             return resolved;
         }
 
+        protected override Task AfterPackagesLoadedAsync()
+        {
+            RemoveDuplicateUpdates();
+            return Task.CompletedTask;
+        }
+
+        /// <summary>
+        /// Shows an app once when two managers both offer an update for it (for example WinGet
+        /// and GitHub Releases through the same repository). The higher offered version wins;
+        /// when the versions are equal or cannot be compared, the channel listed first in the
+        /// loader's manager list wins.
+        /// </summary>
+        private void RemoveDuplicateUpdates()
+        {
+            IPackage[] packages = [.. PackageReference.Values];
+            if (packages.Length < 2)
+                return;
+            HashSet<IPackage> removed = [];
+            foreach (IPackage package in packages)
+            {
+                if (removed.Contains(package) || package.Manager is not ICrossManagerPackageAliases aliases)
+                    continue;
+                IReadOnlyList<(string ManagerId, string PackageId)> aliasKeys;
+                try
+                {
+                    aliasKeys = aliases.GetAliases(package);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"Could not look up the packages that duplicate {package.Id}: {ex.Message}");
+                    continue;
+                }
+                if (aliasKeys.Count == 0)
+                    continue;
+                foreach (IPackage other in packages)
+                {
+                    if (removed.Contains(package))
+                        break;
+                    if (ReferenceEquals(other, package) || removed.Contains(other))
+                        continue;
+                    if (
+                        !aliasKeys.Any(alias =>
+                            string.Equals(alias.ManagerId, other.Manager.Id, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(alias.PackageId, other.Id, StringComparison.OrdinalIgnoreCase)
+                        )
+                    )
+                        continue;
+                    IPackage loser = ChooseDuplicateToDrop(package, other);
+                    IPackage winner = ReferenceEquals(loser, package) ? other : package;
+                    removed.Add(loser);
+                    Logger.Info(
+                        $"Showing {winner.Id} once: hiding the {loser.Manager.Name} update {loser.VersionString} -> {loser.NewVersionString} in favour of {winner.Manager.Name} {winner.NewVersionString}."
+                    );
+                    Remove(loser);
+                }
+            }
+        }
+
+        private IPackage ChooseDuplicateToDrop(IPackage first, IPackage second)
+        {
+            int comparison = CompareOfferedVersions(first, second);
+            if (comparison > 0)
+                return second;
+            if (comparison < 0)
+                return first;
+            int firstChannel = ChannelIndex(first);
+            int secondChannel = ChannelIndex(second);
+            if (firstChannel != secondChannel)
+                return firstChannel < secondChannel ? second : first;
+            return string.CompareOrdinal(first.Manager.Id, second.Manager.Id) <= 0 ? second : first;
+        }
+
+        private static int CompareOfferedVersions(IPackage first, IPackage second)
+        {
+            bool firstKnown = first.NormalizedNewVersion != default;
+            bool secondKnown = second.NormalizedNewVersion != default;
+            if (firstKnown && secondKnown)
+                return first.NormalizedNewVersion.CompareTo(second.NormalizedNewVersion);
+            if (firstKnown != secondKnown)
+                return firstKnown ? 1 : -1;
+            return 0;
+        }
+
+        private int ChannelIndex(IPackage package)
+        {
+            for (int i = 0; i < Managers.Count; i++)
+            {
+                if (ReferenceEquals(Managers[i], package.Manager))
+                    return i;
+            }
+            return int.MaxValue;
+        }
+
         private static bool IsPending(IPackage package) =>
             package.Tag is PackageTag.OnQueue or PackageTag.BeingProcessed;
 

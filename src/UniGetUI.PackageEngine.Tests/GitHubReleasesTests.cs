@@ -1463,6 +1463,33 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Equal("/S", adopted.Details.UninstallArguments);
     }
 
+    [Fact]
+    public void TheGitHubManagerNamesTheWinGetPackagesBoundToItsRepository()
+    {
+        GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");
+        GitHubWinGetCache.Save(
+        [
+            new GitHubWinGetEntry { Id = "KnifeLemon.Filee", Repository = "KnifeLemon/Filee", CheckedAt = DateTimeOffset.UtcNow.ToString("O") },
+            new GitHubWinGetEntry { Id = "Other.App", Repository = "Other/App", CheckedAt = DateTimeOffset.UtcNow.ToString("O") },
+            new GitHubWinGetEntry { Id = "Elsewhere.Filee", Repository = null, CheckedAt = DateTimeOffset.UtcNow.ToString("O") },
+        ]);
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "KnifeLemon/Filee";
+            b.Name = "Filee";
+        });
+        GitHubBindingStore.Upsert(binding);
+        GitHubReleases manager = new();
+        manager.Initialize();
+        Package package = new("Filee", binding.PackageId, "2.7.0", "2.8.0", manager.SourceFor(binding), manager);
+
+        Assert.Equal([("winget", "KnifeLemon.Filee")], manager.GetAliases(package));
+
+        // A package that is not one of this manager's bindings has no aliases.
+        Package other = new("Other", "someone/else", "1.0", "2.0", manager.SourceFor(binding), manager);
+        Assert.Empty(manager.GetAliases(other));
+    }
+
     private static byte[] InnoInstaller() =>
         [.. File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe")),
             .. Encoding.ASCII.GetBytes("Inno Setup Setup Data (6.3.0)")];

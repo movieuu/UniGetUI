@@ -18,9 +18,12 @@ namespace UniGetUI.PackageEngine.Managers.GitHubReleasesManager;
 /// UniGetUI's installer packages already use (WinInstaller); this manager only decides which
 /// release asset to fetch and which installed app it belongs to.
 /// </summary>
-public sealed class GitHubReleases : PackageManager
+public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
 {
     public const string ManagerId = "github";
+
+    /// <summary>The id WinGet gives its manager, used to name the WinGet packages a binding aliases.</summary>
+    private const string WinGetManagerId = "winget";
 
     private static readonly TimeSpan EntryLifetime = TimeSpan.FromSeconds(30);
 
@@ -107,6 +110,30 @@ public sealed class GitHubReleases : PackageManager
             _forceRefresh = true;
         }
         ((BaseSourceHelper)SourcesHelper).RefreshSources();
+    }
+
+    /// <summary>
+    /// A bound repository is the same app as every WinGet package whose manifest installs from
+    /// that repository (the cache the suggestion scan fills). The updates list uses this to show
+    /// the app once instead of once per manager.
+    /// </summary>
+    public IReadOnlyList<(string ManagerId, string PackageId)> GetAliases(IPackage package)
+    {
+        GitHubBinding? binding = GitHubBindingStore.FindByPackageId(package.Id);
+        if (binding is null)
+            return [];
+        string repository = binding.Repository.Trim();
+        List<(string, string)> aliases = [];
+        foreach (GitHubWinGetEntry entry in GitHubWinGetCache.Load())
+        {
+            if (string.IsNullOrWhiteSpace(entry.Id)
+                || !string.Equals(entry.Repository?.Trim(), repository, StringComparison.OrdinalIgnoreCase))
+                continue;
+            (string, string) alias = (WinGetManagerId, entry.Id.Trim());
+            if (!aliases.Contains(alias))
+                aliases.Add(alias);
+        }
+        return aliases;
     }
 
     /// <summary>Drops cached releases and sources after a binding was added, changed or removed.</summary>

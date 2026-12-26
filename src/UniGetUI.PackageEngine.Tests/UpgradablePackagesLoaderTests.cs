@@ -7,6 +7,7 @@ using UniGetUI.Interface.Enums;
 using UniGetUI.PackageEngine.Classes.Packages.Classes;
 using UniGetUI.PackageEngine.Classes.Serializable;
 using UniGetUI.PackageEngine.Interfaces;
+using UniGetUI.PackageEngine.Interfaces;
 using UniGetUI.PackageEngine.Managers.MacPortsManager;
 using UniGetUI.PackageEngine.PackageClasses;
 using UniGetUI.PackageEngine.PackageLoader;
@@ -661,6 +662,112 @@ public sealed class UpgradablePackagesLoaderTests : IDisposable
         }
 
         await installedLoad.WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
+    private static Package Update(IPackageManager manager, string name, string id, string installed, string offered) =>
+        new PackageBuilder()
+            .WithManager(manager)
+            .WithName(name)
+            .WithId(id)
+            .WithVersion(installed)
+            .WithNewVersion(offered)
+            .Build();
+
+    [Fact]
+    public async Task ReloadPackages_KeepsTheHigherOfferedVersionWhenTwoChannelsListTheSameApp()
+    {
+        using var internetWait = new DisabledInternetWait();
+        var winget = new PackageManagerBuilder()
+            .WithName("winget")
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "KnifeLemon.Filee", "2.7.0", "2.8.0")])
+            .Build();
+        var github = new PackageManagerBuilder()
+            .WithName("GitHub Releases")
+            .WithAliases(_ => [("winget", "KnifeLemon.Filee")])
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "knifelemon/filee", "2.7.0", "2.9.0")])
+            .Build();
+        _ = new InstalledPackagesLoader([winget, github]);
+        _ = new DiscoverablePackagesLoader([winget, github]);
+        var loader = new TestUpgradablePackagesLoader([winget, github]);
+
+        await loader.ReloadPackages().WaitAsync(TimeSpan.FromSeconds(30));
+
+        IPackage kept = Assert.Single(loader.Packages);
+        Assert.Equal("knifelemon/filee", kept.Id);
+        Assert.Equal("2.9.0", kept.NewVersionString);
+    }
+
+    [Theory]
+    [InlineData(true, "KnifeLemon.Filee")]
+    [InlineData(false, "knifelemon/filee")]
+    public async Task ReloadPackages_KeepsTheFirstChannelWhenTwoChannelsOfferTheSameVersion(
+        bool wingetFirst,
+        string expectedId
+    )
+    {
+        using var internetWait = new DisabledInternetWait();
+        var winget = new PackageManagerBuilder()
+            .WithName("winget")
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "KnifeLemon.Filee", "2.7.0", "2.8.0")])
+            .Build();
+        var github = new PackageManagerBuilder()
+            .WithName("GitHub Releases")
+            .WithAliases(_ => [("winget", "KnifeLemon.Filee")])
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "knifelemon/filee", "2.7.0", "2.8.0")])
+            .Build();
+        IPackageManager[] managers = wingetFirst ? [winget, github] : [github, winget];
+        _ = new InstalledPackagesLoader(managers);
+        _ = new DiscoverablePackagesLoader(managers);
+        var loader = new TestUpgradablePackagesLoader(managers);
+
+        await loader.ReloadPackages().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(expectedId, Assert.Single(loader.Packages).Id);
+    }
+
+    [Fact]
+    public async Task ReloadPackages_KeepsUpdatesThatAreNotLinkedAsTheSameApp()
+    {
+        using var internetWait = new DisabledInternetWait();
+        var winget = new PackageManagerBuilder()
+            .WithName("winget")
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "KnifeLemon.Filee", "2.7.0", "2.8.0")])
+            .Build();
+        var github = new PackageManagerBuilder()
+            .WithName("GitHub Releases")
+            .WithAliases(_ => [("winget", "Someone.Else")])
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "knifelemon/filee", "2.7.0", "2.8.0")])
+            .Build();
+        _ = new InstalledPackagesLoader([winget, github]);
+        _ = new DiscoverablePackagesLoader([winget, github]);
+        var loader = new TestUpgradablePackagesLoader([winget, github]);
+
+        await loader.ReloadPackages().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(2, loader.Packages.Count);
+    }
+
+    [Fact]
+    public async Task ReloadPackages_PrefersAComparableVersionOverAnUnreadableOne()
+    {
+        using var internetWait = new DisabledInternetWait();
+        var winget = new PackageManagerBuilder()
+            .WithName("winget")
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "KnifeLemon.Filee", "2.7.0", "latest")])
+            .Build();
+        var github = new PackageManagerBuilder()
+            .WithName("GitHub Releases")
+            .WithAliases(_ => [("winget", "KnifeLemon.Filee")])
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "knifelemon/filee", "2.7.0", "2.9.0")])
+            .Build();
+        _ = new InstalledPackagesLoader([winget, github]);
+        _ = new DiscoverablePackagesLoader([winget, github]);
+        var loader = new TestUpgradablePackagesLoader([winget, github]);
+
+        await loader.ReloadPackages().WaitAsync(TimeSpan.FromSeconds(30));
+
+        IPackage kept = Assert.Single(loader.Packages);
+        Assert.Equal("knifelemon/filee", kept.Id);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

@@ -456,6 +456,9 @@ namespace UniGetUI.PackageEngine.PackageLoader
                     }
                 }
 
+                if (LoadOperationIdentifier == current_identifier)
+                    await AfterPackagesLoadedAsync();
+
                 bool finishedCurrentLoad;
                 lock (_loadStateLock)
                 {
@@ -535,6 +538,12 @@ namespace UniGetUI.PackageEngine.PackageLoader
         }
 
         protected virtual bool WillQueryAnyManager() => true;
+
+        /// <summary>
+        /// Runs once every manager has listed its packages, before the finished load is published
+        /// as the last completed scan and announced. Subclasses can drop or adjust entries here.
+        /// </summary>
+        protected virtual Task AfterPackagesLoadedAsync() => Task.CompletedTask;
 
         protected virtual Task WaitBeforeLoadingFromManagerAsync(IPackageManager manager) =>
             Task.CompletedTask;

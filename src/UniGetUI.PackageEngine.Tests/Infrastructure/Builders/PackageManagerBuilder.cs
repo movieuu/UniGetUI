@@ -17,6 +17,7 @@ public sealed class PackageManagerBuilder
     private Action<TestPackageOperationHelper>? _operationConfiguration;
     private Action<TestSourceHelper>? _sourceConfiguration;
     private Action<TestPackageManager>? _managerConfiguration;
+    private Func<IPackage, IReadOnlyList<(string ManagerId, string PackageId)>> _aliases = static _ => [];
 
     public PackageManagerBuilder WithName(string name)
     {
@@ -88,6 +89,14 @@ public sealed class PackageManagerBuilder
         return this;
     }
 
+    public PackageManagerBuilder WithAliases(
+        Func<IPackage, IReadOnlyList<(string ManagerId, string PackageId)>> aliases
+    )
+    {
+        _aliases = aliases;
+        return this;
+    }
+
     public PackageManagerBuilder ConfigureManager(Action<TestPackageManager> configure)
     {
         _managerConfiguration += configure;
@@ -107,6 +116,7 @@ public sealed class PackageManagerBuilder
         manager.SetFindPackages(_ => []);
         manager.SetAvailableUpdates(() => _availableUpdatesFactory(manager));
         manager.SetInstalledPackages(() => _installedPackagesFactory(manager));
+        manager.SetAliases(_aliases);
 
         _managerConfiguration?.Invoke(manager);
 

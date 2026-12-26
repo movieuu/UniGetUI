@@ -8,7 +8,7 @@ using UniGetUI.PackageEngine.PackageClasses;
 
 namespace UniGetUI.PackageEngine.Tests.Infrastructure.Fakes;
 
-public sealed class TestPackageManager : PackageManager
+public sealed class TestPackageManager : PackageManager, ICrossManagerPackageAliases
 {
     private bool _installerUrlFollowsPackageVersion;
     private bool _commandLineIsShellInterpreted;
@@ -134,6 +134,15 @@ public sealed class TestPackageManager : PackageManager
     {
         _getInstalledPackages = getInstalledPackages;
     }
+
+    private Func<IPackage, IReadOnlyList<(string ManagerId, string PackageId)>> _aliases = static _ => [];
+
+    public void SetAliases(Func<IPackage, IReadOnlyList<(string ManagerId, string PackageId)>> aliases)
+    {
+        _aliases = aliases;
+    }
+
+    public IReadOnlyList<(string ManagerId, string PackageId)> GetAliases(IPackage package) => _aliases(package);
 
     public bool ExpectsInstalled { get; set; }
 
