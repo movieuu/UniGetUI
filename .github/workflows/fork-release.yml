@@ -141,6 +141,23 @@ jobs:
             }
           }
 
+      - name: Bundle GSudo for elevation
+        shell: pwsh
+        run: |
+          # The Devolutions Elevator refuses to elevate an unsigned parent process; gsudo speaks
+          # the same protocol and works with this unsigned build.
+          $Zip = Join-Path $env:RUNNER_TEMP "gsudo.portable.zip"
+          Invoke-WebRequest -Uri "https://github.com/gerardog/gsudo/releases/download/v2.6.1/gsudo.portable.zip" -OutFile $Zip
+          $Hash = (Get-FileHash $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($Hash -ne "21130bf178d7b9891207f00bff56f05b6b363ce9cec7b2d084e45fb12ee51f44") { throw "gsudo.portable.zip hash mismatch: $Hash" }
+          $Extract = Join-Path $env:RUNNER_TEMP "gsudo"
+          if (Test-Path $Extract) { Remove-Item $Extract -Recurse -Force }
+          Expand-Archive -Path $Zip -DestinationPath $Extract -Force
+          $TargetDir = "unigetui_bin/Assets/Utilities"
+          New-Item $TargetDir -ItemType Directory -Force | Out-Null
+          Copy-Item (Join-Path $Extract "x64/gsudo.exe") (Join-Path $TargetDir "gsudo.exe") -Force
+          if (-not (Test-Path (Join-Path $TargetDir "gsudo.exe") -PathType Leaf)) { throw "gsudo.exe was not bundled" }
+
       - name: Prepare installer
         shell: pwsh
         run: |

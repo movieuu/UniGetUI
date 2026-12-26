@@ -85,11 +85,11 @@ public sealed class SelfUpdateDialogLogicTests
     }
 
     [Theory]
-    [InlineData("https://devolutions.net/data/UniGetUIChangeHistoryUpdate.htm#v2026.3.3.0", true)]
-    [InlineData("https://DEVOLUTIONS.net/data/UniGetUIChangeHistoryUpdate.htm?theme=dark", true)]
-    [InlineData("https://devolutions.net/unigetui", false)]
-    [InlineData("https://github.com/Devolutions/UniGetUI/pull/1", false)]
-    [InlineData("http://devolutions.net/data/UniGetUIChangeHistoryUpdate.htm", false)]
+    [InlineData("https://github.com/movieuu/UniGetUI/releases#v2026.3.3.0", true)]
+    [InlineData("https://GITHUB.com/movieuu/UniGetUI/releases?theme=dark", true)]
+    [InlineData("https://github.com/movieuu/UniGetUI", false)]
+    [InlineData("https://github.com/movieuu/UniGetUI/pull/1", false)]
+    [InlineData("http://github.com/movieuu/UniGetUI/releases", false)]
     public void ReleaseNotesPage_OnlyTheChangelogStaysInsideTheDialog(string url, bool expected)
     {
         Assert.Equal(expected, ReleaseNotesLinks.IsReleaseNotesPage(new Uri(url)));
@@ -130,9 +130,9 @@ public sealed class SelfUpdateDialogLogicTests
     }
 
     [Theory]
-    [InlineData("2026.3.3.0", "https://github.com/Devolutions/UniGetUI/releases/tag/v2026.3.3")]
-    [InlineData("2026.3.3", "https://github.com/Devolutions/UniGetUI/releases/tag/v2026.3.3")]
-    [InlineData("2026.3.3.1", "https://github.com/Devolutions/UniGetUI/releases/tag/v2026.3.3.1")]
+    [InlineData("2026.3.3.0", "https://github.com/movieuu/UniGetUI/releases/tag/v2026.3.3")]
+    [InlineData("2026.3.3", "https://github.com/movieuu/UniGetUI/releases/tag/v2026.3.3")]
+    [InlineData("2026.3.3.1", "https://github.com/movieuu/UniGetUI/releases/tag/v2026.3.3.1")]
     public void BrowserDownload_ReleasePageUsesThePublishedTag(string feedVersion, string expected)
     {
         Assert.Equal(expected, ReleaseNotesLinks.BrowserDownloadUrl(feedVersion, "", isWindows: false));

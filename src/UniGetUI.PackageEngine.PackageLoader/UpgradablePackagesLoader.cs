@@ -243,6 +243,7 @@ namespace UniGetUI.PackageEngine.PackageLoader
             if (packages.Length < 2)
                 return;
             HashSet<IPackage> removed = [];
+            Dictionary<string, int> channelOrder = BuildChannelOrder();
             foreach (IPackage package in packages)
             {
                 if (removed.Contains(package) || package.Manager is not ICrossManagerPackageAliases aliases)
@@ -272,7 +273,7 @@ namespace UniGetUI.PackageEngine.PackageLoader
                         )
                     )
                         continue;
-                    IPackage loser = ChooseDuplicateToDrop(package, other);
+                    IPackage loser = ChooseDuplicateToDrop(package, other, channelOrder);
                     IPackage winner = ReferenceEquals(loser, package) ? other : package;
                     removed.Add(loser);
                     Logger.Info(
@@ -283,18 +284,33 @@ namespace UniGetUI.PackageEngine.PackageLoader
             }
         }
 
-        private IPackage ChooseDuplicateToDrop(IPackage first, IPackage second)
+        private IPackage ChooseDuplicateToDrop(IPackage first, IPackage second, Dictionary<string, int> channelOrder)
         {
             int comparison = CompareOfferedVersions(first, second);
             if (comparison > 0)
                 return second;
             if (comparison < 0)
                 return first;
-            int firstChannel = ChannelIndex(first);
-            int secondChannel = ChannelIndex(second);
+            int firstChannel = ChannelIndex(first, channelOrder);
+            int secondChannel = ChannelIndex(second, channelOrder);
             if (firstChannel != secondChannel)
                 return firstChannel < secondChannel ? second : first;
             return string.CompareOrdinal(first.Manager.Id, second.Manager.Id) <= 0 ? second : first;
+        }
+
+        /// <summary>
+        /// The channel priority the user configured (a comma-separated list of manager ids), then
+        /// any other manager in the order the loader was given them.
+        /// </summary>
+        private Dictionary<string, int> BuildChannelOrder()
+        {
+            Dictionary<string, int> order = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string id in Settings.GetValue(Settings.K.UpdateChannelPriority)
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                order.TryAdd(id, order.Count);
+            for (int i = 0; i < Managers.Count; i++)
+                order.TryAdd(Managers[i].Id, order.Count);
+            return order;
         }
 
         private static int CompareOfferedVersions(IPackage first, IPackage second)
@@ -308,15 +324,8 @@ namespace UniGetUI.PackageEngine.PackageLoader
             return 0;
         }
 
-        private int ChannelIndex(IPackage package)
-        {
-            for (int i = 0; i < Managers.Count; i++)
-            {
-                if (ReferenceEquals(Managers[i], package.Manager))
-                    return i;
-            }
-            return int.MaxValue;
-        }
+        private static int ChannelIndex(IPackage package, Dictionary<string, int> channelOrder) =>
+            channelOrder.TryGetValue(package.Manager.Id, out int index) ? index : int.MaxValue;
 
         private static bool IsPending(IPackage package) =>
             package.Tag is PackageTag.OnQueue or PackageTag.BeingProcessed;

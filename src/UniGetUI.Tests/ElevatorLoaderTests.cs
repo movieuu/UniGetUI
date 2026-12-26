@@ -130,6 +130,18 @@ public sealed class ElevatorLoaderTests : IDisposable
     }
 
     [Fact]
+    public async Task PrefersTheBundledGSudoOverTheBundledElevator()
+    {
+        string executableDirectory = Path.Join(_root, "app");
+        CreateElevator(executableDirectory);
+        string gsudo = Path.Join(executableDirectory, "Assets", "Utilities", "gsudo.exe");
+        File.WriteAllText(gsudo, "");
+
+        Assert.Equal(gsudo, ElevatorLoader.ResolveBundledGSudoPath(executableDirectory));
+        Assert.Equal(gsudo, await ElevatorLoader.ResolveWindowsElevatorPathAsync(executableDirectory, forceUserGSudo: false, useSystemGSudo: false));
+    }
+
+    [Fact]
     public async Task UsesTheBundledElevatorWhenPresent()
     {
         string executableDirectory = Path.Join(_root, "app");

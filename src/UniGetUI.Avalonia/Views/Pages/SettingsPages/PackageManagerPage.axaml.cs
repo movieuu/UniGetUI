@@ -94,7 +94,9 @@ public sealed partial class PackageManagerPage : UserControl, ISettingsPage
 
             BuildExtraControls(disableNotifsCard);
 
-            // ── Per-manager minimum update age
+            // ── Per-manager minimum update age (GitHub Releases does not publish release dates)
+            if (manager.Name != "GitHub Releases")
+            {
             ExtraControls.Children.Add(new TextBlock
             {
                 Margin = new Thickness(44, 24, 4, 8),
@@ -220,6 +222,7 @@ public sealed partial class PackageManagerPage : UserControl, ISettingsPage
 
             ExtraControls.Children.Add(minimumAgeCard);
             ExtraControls.Children.Add(customAgeCard);
+            }
         }
 
         // ── Logs card
@@ -614,6 +617,7 @@ public sealed partial class PackageManagerPage : UserControl, ISettingsPage
                     SettingName = CoreSettings.K.GitHubReleasesAllowUnsigned,
                     Text = CoreTools.Translate("Allow unsigned installers for every GitHub Releases binding (skip the Authenticode check)"),
                 });
+                ExtraControls.Children.Add(BuildUpdateChannelPriorityCard());
                 ExtraControls.Children.Add(BuildGitHubReleasesCard());
                 break;
 
@@ -623,6 +627,69 @@ public sealed partial class PackageManagerPage : UserControl, ISettingsPage
                 ExtraControls.Children.Add(disableNotifsCard);
                 break;
         }
+    }
+
+    private SettingsCard BuildUpdateChannelPriorityCard()
+    {
+        (string Id, string Name)[] channels = [("winget", "WinGet"), ("github", "GitHub Releases")];
+        List<string> order = [];
+        foreach (string id in CoreSettings.GetValue(CoreSettings.K.UpdateChannelPriority)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string? known = channels.FirstOrDefault(c => c.Id.Equals(id, StringComparison.OrdinalIgnoreCase)).Id;
+            if (known is not null && !order.Contains(known, StringComparer.OrdinalIgnoreCase))
+                order.Add(known);
+        }
+        foreach ((string id, _) in channels)
+            if (!order.Contains(id, StringComparer.OrdinalIgnoreCase))
+                order.Add(id);
+
+        StackPanel rows = new() { Spacing = 6 };
+        void Refresh()
+        {
+            rows.Children.Clear();
+            CoreSettings.SetValue(CoreSettings.K.UpdateChannelPriority, string.Join(",", order));
+            for (int i = 0; i < order.Count; i++)
+            {
+                int index = i;
+                string name = channels.First(c => c.Id.Equals(order[index], StringComparison.OrdinalIgnoreCase)).Name;
+                var up = new Button { Content = "↑", MinWidth = 36, HorizontalContentAlignment = HorizontalAlignment.Center };
+                var down = new Button { Content = "↓", MinWidth = 36, HorizontalContentAlignment = HorizontalAlignment.Center };
+                AutomationProperties.SetName(up, CoreTools.Translate("Move {0} up", name));
+                AutomationProperties.SetName(down, CoreTools.Translate("Move {0} down", name));
+                up.IsEnabled = index > 0;
+                down.IsEnabled = index < order.Count - 1;
+                up.Click += (_, _) =>
+                {
+                    (order[index - 1], order[index]) = (order[index], order[index - 1]);
+                    Refresh();
+                };
+                down.Click += (_, _) =>
+                {
+                    (order[index + 1], order[index]) = (order[index], order[index + 1]);
+                    Refresh();
+                };
+                Grid row = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 6 };
+                TextBlock label = new() { Text = name, VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(label, 0);
+                Grid.SetColumn(up, 1);
+                Grid.SetColumn(down, 2);
+                row.Children.Add(label);
+                row.Children.Add(up);
+                row.Children.Add(down);
+                rows.Children.Add(row);
+            }
+        }
+        Refresh();
+
+        return new SettingsCard
+        {
+            Header = CoreTools.Translate("Update channel priority"),
+            Description = CoreTools.Translate("When two channels offer an update for the same app, the one listed first is kept. A higher offered version always wins."),
+            Content = rows,
+            CornerRadius = new CornerRadius(0),
+            BorderThickness = new Thickness(1, 0, 1, 0),
+        };
     }
 
     private ButtonCard BuildGitHubReleasesCard()

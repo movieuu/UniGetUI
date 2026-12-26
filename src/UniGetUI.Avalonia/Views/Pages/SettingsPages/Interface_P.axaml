@@ -49,19 +49,19 @@
             <Border Height="16"/>
 
             <settings:TranslatedTextBlock Text="Rendering"
+                                         IsVisible="False"
                                          FontSize="14"
                                          FontWeight="SemiBold"
                                          Margin="44,32,4,8"
-                                         automation:AutomationProperties.HeadingLevel="2"
-                                         IsVisible="{Binding IsWindows}"/>
+                                         automation:AutomationProperties.HeadingLevel="2"/>
 
             <settings:CheckboxCard x:Name="InterfaceRenderingCard"
+                                   IsVisible="False"
                                    SettingName="DisableAutoSoftwareRenderingOnGpuLessHosts"
                                    Text="{t:Translate Automatically switch to software rendering when Windows has no hardware GPU}"
                                    WarningText="{t:Translate Restart UniGetUI to apply this change}"
                                    StateChangedCommand="{Binding ShowRestartRequiredCommand}"
-                                   CornerRadius="8"
-                                   IsVisible="{Binding IsWindows}"/>
+                                   CornerRadius="8"/>
 
             <Border Height="16"/>
 
@@ -111,12 +111,14 @@
                                           automation:AutomationProperties.HeadingLevel="2"/>
 
             <settings:CheckboxCard x:Name="InterfacePackageListsCard"
+                                   IsVisible="False"
                                    SettingName="DisableIconsOnPackageLists"
                                    Text="{t:Translate Show package icons on package lists}"
                                    StateChangedCommand="{Binding ShowRestartRequiredCommand}"
                                    CornerRadius="8,8,0,0"/>
 
             <settings:CheckboxCard x:Name="PackageIllustrationsCard"
+                                   IsVisible="False"
                                    SettingName="DisablePackageIllustrations"
                                    Text="{t:Translate Show illustrations on package lists}"
                                    WarningText="{t:Translate Restart UniGetUI to apply this change}"
@@ -125,6 +127,7 @@
                                    BorderThickness="1,0,1,1"/>
 
             <settings:ButtonCard x:Name="ResetIconCache"
+                                 IsVisible="False"
                                  CornerRadius="0,0,8,8"
                                  BorderThickness="1,0,1,1"
                                  Header="{Binding IconCacheSizeText}"

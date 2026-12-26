@@ -79,6 +79,16 @@ internal static partial class ElevatorLoader
             return string.Empty;
         }
 
+        // The bundled Devolutions Elevator refuses to run when the parent UniGetUI.exe is not
+        // validly signed (custom builds are unsigned), so a bundled gsudo.exe is preferred: it
+        // speaks the same protocol and elevates through UAC regardless of the parent signature.
+        string? bundledGSudo = ResolveBundledGSudoPath(executableDirectory);
+        if (bundledGSudo is not null)
+        {
+            Logger.Debug($"Using bundled GSudo at {bundledGSudo}");
+            return bundledGSudo;
+        }
+
         string? bundledPath = ResolveBundledElevatorPath(executableDirectory);
         if (bundledPath is not null)
         {
@@ -88,6 +98,25 @@ internal static partial class ElevatorLoader
 
         Logger.Error("UniGetUI Elevator was not found; operations that require administrator rights will fail.");
         return string.Empty;
+    }
+
+    internal static string? ResolveBundledGSudoPath(string executableDirectory)
+    {
+        foreach (string directory in CandidateDirectories(executableDirectory))
+        {
+            string path = Path.Join(directory, "Assets", "Utilities", "gsudo.exe");
+            if (File.Exists(path))
+                return path;
+        }
+        return null;
+    }
+
+    private static IEnumerable<string> CandidateDirectories(string executableDirectory)
+    {
+        yield return executableDirectory;
+        string? parentDirectory = Path.GetDirectoryName(executableDirectory);
+        if (!string.IsNullOrEmpty(parentDirectory))
+            yield return parentDirectory;
     }
 
     internal static string? ResolveBundledElevatorPath(string executableDirectory)

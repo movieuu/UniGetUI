@@ -3339,5 +3339,9 @@
   "Bound {0} repositories. {1} could not be bound: {2}; and {3} more, mostly: {4}": "已绑定 {0} 个仓库，{1} 个未能绑定：{2}；另有 {3} 个未绑定，主要原因：{4}",
   "This release only offers builds for older Windows versions (such as Windows 7 or 8), which UniGetUI does not support.": "该发行版仅提供面向旧版 Windows（如 Windows 7 或 8）的安装包，UniGetUI 不支持这些系统。",
   "{0} is not signed by a trusted publisher, so UniGetUI will not run it. If you trust this source, allow unsigned installers on the GitHub Releases settings page (or enable \"Allow unsigned installers\" on this binding), then try again.": "{0} 没有受信任的数字签名，UniGetUI 不会运行它。如果你信任该来源，请在 GitHub 发行版设置页开启“允许未签名的安装包”，或编辑这条绑定并勾选“允许未签名的安装包（跳过 Authenticode 检查）”，然后重试。",
-  "Allow unsigned installers for every GitHub Releases binding (skip the Authenticode check)": "为所有 GitHub 发行版绑定允许未签名的安装包（跳过 Authenticode 检查）"
+  "Allow unsigned installers for every GitHub Releases binding (skip the Authenticode check)": "为所有 GitHub 发行版绑定允许未签名的安装包（跳过 Authenticode 检查）",
+  "Update channel priority": "更新渠道优先级",
+  "When two channels offer an update for the same app, the one listed first is kept. A higher offered version always wins.": "当两个渠道为同一应用都提供更新时，保留排在前面的渠道；版本号更高的一方始终优先。",
+  "Move {0} up": "将 {0} 上移",
+  "Move {0} down": "将 {0} 下移"
 }

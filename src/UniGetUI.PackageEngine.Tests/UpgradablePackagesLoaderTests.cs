@@ -725,6 +725,35 @@ public sealed class UpgradablePackagesLoaderTests : IDisposable
     }
 
     [Fact]
+    public async Task ReloadPackages_FollowsTheConfiguredChannelPriority()
+    {
+        using var internetWait = new DisabledInternetWait();
+        Settings.SetValue(Settings.K.UpdateChannelPriority, "github,winget");
+        var winget = new PackageManagerBuilder()
+            .WithName("winget")
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "KnifeLemon.Filee", "2.7.0", "2.8.0")])
+            .Build();
+        var github = new PackageManagerBuilder()
+            .WithName("GitHub Releases")
+            .ConfigureManager(manager =>
+            {
+                var properties = manager.Properties;
+                properties.Id = "github";
+                manager.Properties = properties;
+            })
+            .WithAliases(_ => [("winget", "KnifeLemon.Filee")])
+            .WithAvailableUpdates(manager => [Update(manager, "Filee", "knifelemon/filee", "2.7.0", "2.8.0")])
+            .Build();
+        _ = new InstalledPackagesLoader([winget, github]);
+        _ = new DiscoverablePackagesLoader([winget, github]);
+        var loader = new TestUpgradablePackagesLoader([winget, github]);
+
+        await loader.ReloadPackages().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal("knifelemon/filee", Assert.Single(loader.Packages).Id);
+    }
+
+    [Fact]
     public async Task ReloadPackages_KeepsUpdatesThatAreNotLinkedAsTheSameApp()
     {
         using var internetWait = new DisabledInternetWait();

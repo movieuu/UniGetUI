@@ -14,17 +14,12 @@ public class SettingsSearchIndexTests
     [InlineData("devolutions agent")]
     [InlineData("rules")]
     [InlineData("enforcement")]
-    public void Search_ReturnsPolicyInspectorOnWindows(string query)
+    public void Search_DoesNotReturnTheHiddenPolicyInspectorOnWindows(string query)
     {
-        // The base "Inspect active package broker policy" entry (Anchor == null) must remain the
-        // unique unanchored match. The anchored policy-management action entries (Edit/Create/
-        // Replace identity) intentionally also match the "policy" query, so we only assert
-        // uniqueness of the unanchored base entry rather than of the whole result set.
-        SettingsSearchResult result = Assert.Single(
-            SettingsSearchIndex.Search(query, limit: 100, isWindows: true),
-            result => result.PageType == typeof(AgentPolicyInspector) && result.Anchor is null);
+        IReadOnlyList<SettingsSearchResult> results =
+            SettingsSearchIndex.Search(query, limit: 100, isWindows: true);
 
-        Assert.Equal("Active package broker policy", result.PageTitle);
+        Assert.DoesNotContain(results, result => result.PageType == typeof(AgentPolicyInspector));
     }
 
     [Fact]

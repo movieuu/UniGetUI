@@ -134,6 +134,15 @@ internal static class TuiBootstrapper
                 }
             }
 
+            string bundledGSudo = Path.Join(CoreData.UniGetUIExecutableDirectory,
+                "Assets", "Utilities", "gsudo.exe");
+            if (File.Exists(bundledGSudo))
+            {
+                CoreData.ElevatorPath = bundledGSudo;
+                Logger.Debug($"Using bundled gsudo.exe at {bundledGSudo} for elevation.");
+                return;
+            }
+
             string bundled = Path.Join(CoreData.UniGetUIExecutableDirectory,
                 "Assets", "Utilities", "UniGetUI Elevator.exe");
             if (File.Exists(bundled))

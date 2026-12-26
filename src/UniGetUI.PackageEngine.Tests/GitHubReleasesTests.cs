@@ -646,6 +646,24 @@ public sealed class GitHubReleasesTests : IDisposable
     }
 
     [Fact]
+    public void SuggestsEachRepositoryOnlyOnceWhenSeveralAppsPointAtIt()
+    {
+        ArpEntries.Source = () => [Entry("Updainium_user", "Updainium", "1.0"), Entry("Updainium_machine", "Updainium", "1.0", perMachine: true)];
+        string userApp = GitHubDiscovery.AppId("Updainium_user", false);
+        string machineApp = GitHubDiscovery.AppId("Updainium_machine", true);
+
+        IReadOnlyList<GitHubSuggestion> suggestions = GitHubDiscovery.SuggestBindings(
+            new Dictionary<string, string>
+            {
+                [userApp] = "livrasand/Updainium",
+                [machineApp] = "livrasand/updainium",
+            });
+
+        GitHubSuggestion suggestion = Assert.Single(suggestions);
+        Assert.Equal("livrasand/Updainium", suggestion.Repository);
+    }
+
+    [Fact]
     public void CachesWinGetManifestLinksUntilTheyExpire()
     {
         GitHubWinGetCache.TestPathOverride = Path.Combine(_directory, "winget-manifests.json");

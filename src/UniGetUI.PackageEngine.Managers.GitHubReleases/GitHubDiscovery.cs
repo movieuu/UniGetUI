@@ -111,6 +111,9 @@ public static class GitHubDiscovery
             .Select(binding => (binding.UninstallKey!.ToLowerInvariant(), binding.UninstallPerMachine!.Value))
             .ToHashSet();
 
+        // One suggestion per repository: an app can have several Apps and Features entries
+        // (per-user and per-machine installs, or two uninstall keys) that all name the same repo.
+        HashSet<string> suggestedRepositories = new(StringComparer.OrdinalIgnoreCase);
         List<GitHubSuggestion> suggestions = [];
         foreach (InstalledAppInfo app in ListInstalledApps())
         {
@@ -121,7 +124,8 @@ public static class GitHubDiscovery
                 && manifestRepositories.TryGetValue(AppId(app), out string? manifestRepository)
                 && GitHubBinding.TryParseRepository(manifestRepository, out string manifestRepo))
             {
-                if (boundRepositories.Contains(manifestRepo.ToLowerInvariant()))
+                if (boundRepositories.Contains(manifestRepo.ToLowerInvariant())
+                    || !suggestedRepositories.Add(manifestRepo))
                     continue;
                 suggestions.Add(new GitHubSuggestion(app, manifestRepo, WinGetSource));
                 continue;
@@ -130,7 +134,8 @@ public static class GitHubDiscovery
             {
                 if (!TryExtractRepository(url, out string repository))
                     continue;
-                if (boundRepositories.Contains(repository.ToLowerInvariant()))
+                if (boundRepositories.Contains(repository.ToLowerInvariant())
+                    || !suggestedRepositories.Add(repository))
                     break;
                 suggestions.Add(new GitHubSuggestion(app, repository, PublisherSource));
                 break;

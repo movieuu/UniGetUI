@@ -773,6 +773,79 @@ public sealed class AutoUpdaterTests
         Assert.Equal("abcdef1234", AutoUpdaterHelpers.NormalizeThumbprint("AB:CD ef-12_34"));
     }
 
+    [Fact]
+    public async Task ForkUpdateCheck_ReadsTheLatestForkReleaseAndItsInstallerDigest()
+    {
+        try
+        {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = () => Task.FromResult("""
+            {
+              "tag_name": "v2026.12.1",
+              "assets": [
+                { "name": "UniGetUI.x64.zip", "browser_download_url": "https://github.com/movieuu/UniGetUI/releases/download/v2026.12.1/UniGetUI.x64.zip", "digest": "sha256:aaaa" },
+                { "name": "UniGetUI.Installer.x64.exe", "browser_download_url": "https://github.com/movieuu/UniGetUI/releases/download/v2026.12.1/UniGetUI.Installer.x64.exe", "digest": "sha256:ABCDEF" }
+              ]
+            }
+            """);
+
+            AvaloniaAutoUpdater.UpdateCandidate candidate = await AvaloniaAutoUpdater.CheckForkReleasesForTestAsync();
+
+            Assert.Equal("2026.12.1", candidate.VersionName);
+            Assert.Equal("ABCDEF", candidate.InstallerHash);
+            Assert.Equal("https://github.com/movieuu/UniGetUI/releases/download/v2026.12.1/UniGetUI.Installer.x64.exe", candidate.InstallerDownloadUrl);
+            Assert.Equal("GitHubReleases", candidate.SourceName);
+            Assert.True(candidate.IsUpgradable);
+        }
+        finally
+        {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+        }
+    }
+
+    [Fact]
+    public async Task ForkUpdateCheck_OffersNothingWhenTheForkReleaseIsNotNewer()
+    {
+        try
+        {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = () => Task.FromResult("""
+            {
+              "tag_name": "v0.0.1",
+              "assets": [
+                { "name": "UniGetUI.Installer.x64.exe", "browser_download_url": "https://github.com/movieuu/UniGetUI/releases/download/v0.0.1/UniGetUI.Installer.x64.exe", "digest": "sha256:ABCDEF" }
+              ]
+            }
+            """);
+
+            AvaloniaAutoUpdater.UpdateCandidate candidate = await AvaloniaAutoUpdater.CheckForkReleasesForTestAsync();
+
+            Assert.False(candidate.IsUpgradable);
+            Assert.Equal("0.0.1", candidate.VersionName);
+        }
+        finally
+        {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+        }
+    }
+
+    [Fact]
+    public async Task ForkUpdateCheck_ReportsAReleaseWithoutTheWindowsInstaller()
+    {
+        try
+        {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = () => Task.FromResult("""
+            { "tag_name": "v2026.12.1", "assets": [] }
+            """);
+
+            Exception error = await Assert.ThrowsAnyAsync<Exception>(() => AvaloniaAutoUpdater.CheckForkReleasesForTestAsync());
+
+            Assert.Contains("UniGetUI.Installer.x64.exe", error.Message);
+        }
+        finally
+        {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+        }
+    }
+
 #if DEBUG
     [Fact]
     public void RegistryHelpers_ParseTrimmedStringsAndTruthyValues()

@@ -654,7 +654,7 @@ internal static partial class AvaloniaAutoUpdater
             if (
                 File.Exists(installerPath)
                 && await CheckInstallerHashAsync(installerPath, candidate.InstallerHash, overrides)
-                && CheckInstallerSignerThumbprint(installerPath, overrides)
+                && CheckInstallerSignerThumbprint(installerPath, overrides, allowUnsignedForkBuild: candidate.SourceName == FORK_UPDATE_SOURCE)
             )
             {
                 ClearInstallerValidationFailure(GetInstallerValidationFailureMarkerPath(installerPath));
@@ -732,7 +732,7 @@ internal static partial class AvaloniaAutoUpdater
 
             if (
                 await CheckInstallerHashAsync(downloadedInstallerPath, candidate.InstallerHash, overrides)
-                && CheckInstallerSignerThumbprint(downloadedInstallerPath, overrides)
+                && CheckInstallerSignerThumbprint(downloadedInstallerPath, overrides, allowUnsignedForkBuild: candidate.SourceName == FORK_UPDATE_SOURCE)
             )
             {
                 UpdaterDownloadEngine.PromotePartialDownload(
@@ -1858,9 +1858,105 @@ internal static partial class AvaloniaAutoUpdater
     }
 
     // ------------------------------------------------------------------ update check sources
+    private const string FORK_RELEASES_API_URL = "https://api.github.com/repos/movieuu/UniGetUI/releases/latest";
+    private const string FORK_INSTALLER_ASSET_NAME = "UniGetUI.Installer.x64.exe";
+    private const string FORK_UPDATE_SOURCE = "GitHubReleases";
+
     private static async Task<UpdateCandidate> GetUpdateCandidateAsync(UpdaterOverrides overrides, bool useBeta)
     {
-        return await CheckFromProductInfoAsync(overrides, useBeta);
+        return await CheckFromForkReleasesAsync(overrides, useBeta);
+    }
+
+    /// <summary>Test seam: replaces the HTTP fetch of the fork release JSON.</summary>
+    internal static Func<Task<string>>? ForkReleaseJsonSource { get; set; }
+
+    internal static Task<UpdateCandidate> CheckForkReleasesForTestAsync() =>
+        CheckFromForkReleasesAsync(LoadUpdaterOverrides(), useBeta: false);
+
+    /// <summary>
+    /// This fork is updated from its own GitHub Releases (movieuu/UniGetUI) instead of the
+    /// upstream productinfo feed, so the official release is never offered over a fork build.
+    /// </summary>
+    private static async Task<UpdateCandidate> CheckFromForkReleasesAsync(UpdaterOverrides overrides, bool useBeta)
+    {
+        _ = useBeta; // the fork publishes only stable releases; /releases/latest excludes prereleases
+        LogUpdateDebug($"Checking updates via GitHub Releases: {FORK_RELEASES_API_URL}");
+
+        string json;
+        if (ForkReleaseJsonSource is { } source)
+        {
+            json = await source();
+        }
+        else
+        {
+            using HttpClient client = new(CreateHttpClientHandler(overrides));
+            client.Timeout = TimeSpan.FromSeconds(60);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(CoreData.UserAgentString);
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+            json = await client.GetStringAsync(FORK_RELEASES_API_URL);
+        }
+
+        using JsonDocument document = JsonDocument.Parse(json);
+        JsonElement root = document.RootElement;
+        string tag = root.TryGetProperty("tag_name", out JsonElement tagElement) ? tagElement.GetString() ?? "" : "";
+        string version = tag.TrimStart('v', 'V');
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            throw new FormatException("The latest GitHub release has no tag.");
+        }
+
+        JsonElement? installer = null;
+        if (root.TryGetProperty("assets", out JsonElement assets) && assets.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement asset in assets.EnumerateArray())
+            {
+                string name = asset.TryGetProperty("name", out JsonElement nameElement) ? nameElement.GetString() ?? "" : "";
+                if (name.Equals(FORK_INSTALLER_ASSET_NAME, StringComparison.OrdinalIgnoreCase))
+                {
+                    installer = asset;
+                    break;
+                }
+            }
+        }
+
+        string url = installer is { } found && found.TryGetProperty("browser_download_url", out JsonElement urlElement)
+            ? urlElement.GetString() ?? ""
+            : "";
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            throw new PlatformArtifactMissingException($"Release {tag} does not publish {FORK_INSTALLER_ASSET_NAME}.");
+        }
+        if (!IsSourceUrlAllowed(url, overrides.AllowUnsafeUrls))
+        {
+            throw new InvalidOperationException($"Installer URL is not allowed: {url}");
+        }
+
+        string hash = installer is { } hashed && hashed.TryGetProperty("digest", out JsonElement digestElement)
+            ? digestElement.GetString() ?? ""
+            : "";
+        if (hash.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+        {
+            hash = hash["sha256:".Length..];
+        }
+
+        Version currentFallback = new(0, 0, 0, CoreData.BuildNumber);
+        SemanticVersion current = AutoUpdaterHelpers.ParseUpdaterVersionOrFallback(
+            CoreData.VersionName,
+            currentFallback,
+            message => LogUpdateWarn(message)
+        );
+        SemanticVersion available = AutoUpdaterHelpers.ParseUpdaterVersionOrFallback(
+            version,
+            new Version(0, 0, 0, 0),
+            message => LogUpdateWarn(message)
+        );
+        bool upgradable = available > current;
+
+        LogUpdateDebug(
+            $"GitHub Releases check: current={current} (raw='{CoreData.VersionName}'), available={available} (raw='{version}'), upgradable={upgradable}"
+        );
+
+        return new UpdateCandidate(upgradable, version, hash, url, FORK_UPDATE_SOURCE);
     }
 
     private static async Task<UpdateCandidate> CheckFromProductInfoAsync(UpdaterOverrides overrides, bool useBeta)
@@ -1962,11 +2058,19 @@ internal static partial class AvaloniaAutoUpdater
         return false;
     }
 
-    private static bool CheckInstallerSignerThumbprint(string path, UpdaterOverrides overrides)
+    private static bool CheckInstallerSignerThumbprint(string path, UpdaterOverrides overrides, bool allowUnsignedForkBuild = false)
     {
         if (overrides.SkipSignerThumbprintCheck)
         {
             LogUpdateWarn("Registry override: skipping signer thumbprint validation.");
+            return true;
+        }
+
+        if (allowUnsignedForkBuild)
+        {
+            // The fork's releases are unsigned; the SHA-256 digest published by GitHub with the
+            // release asset (verified separately, before this check) is the integrity check.
+            LogUpdateWarn("Fork build installer is unsigned; relying on the release asset's SHA-256 digest.");
             return true;
         }
 
@@ -2105,6 +2209,7 @@ internal static partial class AvaloniaAutoUpdater
 
         return uri.Host.Equals("devolutions.net", StringComparison.OrdinalIgnoreCase)
             || uri.Host.EndsWith(".devolutions.net", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase)
             || uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
             || uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase)
             || uri.Host.Equals("release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase);
@@ -2294,7 +2399,7 @@ internal static partial class AvaloniaAutoUpdater
     // ------------------------------------------------------------------ data types
     private sealed class PlatformArtifactMissingException(string message) : Exception(message);
 
-    private sealed record UpdateCandidate(
+    internal sealed record UpdateCandidate(
         bool IsUpgradable,
         string VersionName,
         string InstallerHash,

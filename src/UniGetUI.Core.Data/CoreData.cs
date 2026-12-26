@@ -6,9 +6,9 @@ namespace UniGetUI.Core.Data
 {
     public static class CoreData
     {
-        private const string GitHubReleasePageBaseUrl = "https://github.com/Devolutions/UniGetUI/releases/tag/";
-        private const string GitHubReleaseApiBaseUrl = "https://api.github.com/repos/Devolutions/UniGetUI/releases/tags/";
-        public const string ReleaseNotesUrl = "https://devolutions.net/data/UniGetUIChangeHistoryUpdate.htm";
+        private const string GitHubReleasePageBaseUrl = "https://github.com/movieuu/UniGetUI/releases/tag/";
+        private const string GitHubReleaseApiBaseUrl = "https://api.github.com/repos/movieuu/UniGetUI/releases/tags/";
+        public const string ReleaseNotesUrl = "https://github.com/movieuu/UniGetUI/releases";
 
         private static int? __code_page;
         public static int CODE_PAGE

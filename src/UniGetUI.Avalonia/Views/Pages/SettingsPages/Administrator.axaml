@@ -77,6 +77,7 @@
                 <UserControl Height="16"/>
 
                 <settings:CheckboxCard x:Name="ProhibitElevationCard"
+                                       IsVisible="False"
                                        SettingName="ProhibitElevation"
                                        Text="{t:Translate Prohibit any kind of Elevation via UniGetUI Elevator or GSudo}"
                                        WarningText="{t:Translate Text='This option WILL cause issues. Any operation incapable of elevating itself WILL FAIL. Install/update/uninstall as administrator will NOT WORK.'}"
@@ -86,6 +87,7 @@
                 <UserControl Height="16"/>
 
                 <settings:CheckboxCard x:Name="UseAgentBrokerCard"
+                                       IsVisible="False"
                                        SettingName="UseAgentBroker"
                                        Text="{t:Translate Delegate package operations to the Devolutions Agent broker}"
                                        WarningText="{t:Translate Text='When enabled, install, update and uninstall operations for supported package managers will be performed by the Devolutions Agent service instead of requesting UAC elevation. Operations will fail unless the agent is installed and running.'}"
@@ -94,6 +96,7 @@
                 <UserControl Height="16"/>
 
                 <settings:SettingsPageButton x:Name="AgentPolicyInspectorCard"
+                                            IsVisible="False"
                                             Icon="ClipboardList"
                                             Text="{t:Translate Inspect active package broker policy}"
                                             UnderText="{t:Translate Check Devolutions Agent reachability and review the policy currently enforced for package operations.}"
