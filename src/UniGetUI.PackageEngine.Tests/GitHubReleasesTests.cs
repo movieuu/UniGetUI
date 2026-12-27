@@ -2,6 +2,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -24,12 +25,17 @@ public sealed class GitHubReleasesTests : IDisposable
 {
     private readonly string _directory = Path.Combine(Path.GetTempPath(), nameof(GitHubReleasesTests), Guid.NewGuid().ToString("N"));
     private readonly Func<bool> _originalGlobalAllowUnsigned;
+    private readonly Func<IReadOnlyList<string>> _originalRunningProcessPaths;
 
     public GitHubReleasesTests()
     {
         Directory.CreateDirectory(_directory);
         GitHubBindingStore.TestPathOverride = Path.Combine(_directory, "bindings.json");
         InstallReceipts.TestPathOverride = Path.Combine(_directory, "receipts.json");
+        GitHubLocalInstallStore.TestPathOverride = Path.Combine(_directory, "local-installs.json");
+        GitHubLocalInstallStore.Reload();
+        _originalRunningProcessPaths = LocalAppInstaller.RunningProcessPaths;
+        LocalAppInstaller.RunningProcessPaths = () => [];
         // The global unsigned switch is stubbed instead of written through Settings.Set: the
         // settings files live in a process-wide directory override shared with parallel test
         // classes, so a test that toggled the real key could delete or recreate the user's own
@@ -44,6 +50,9 @@ public sealed class GitHubReleasesTests : IDisposable
     {
         GitHubBindingStore.TestPathOverride = null;
         InstallReceipts.TestPathOverride = null;
+        GitHubLocalInstallStore.TestPathOverride = null;
+        GitHubLocalInstallStore.Reload();
+        LocalAppInstaller.RunningProcessPaths = _originalRunningProcessPaths;
         GitHubWinGetCache.TestPathOverride = null;
         GitHubOperationHelper.GlobalAllowUnsigned = _originalGlobalAllowUnsigned;
         GitHubBindingStore.Reload();
@@ -2062,6 +2071,301 @@ public sealed class GitHubReleasesTests : IDisposable
 
         Assert.Empty(started);
         Assert.Equal("2.0", InstallReceipts.InstalledVersion(binding.PackageId, Entry("{TOOL}", "Tool", "2.0")));
+    }
+
+    // ── Portable folders and single-file programs ─────────────────────────────
+
+    private static byte[] ZipBytes(params (string Name, string Content)[] entries)
+    {
+        using MemoryStream stream = new();
+        using (ZipArchive archive = new(stream, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach ((string name, string content) in entries)
+            {
+                ZipArchiveEntry entry = archive.CreateEntry(name);
+                using Stream entryStream = entry.Open();
+                entryStream.Write(Encoding.UTF8.GetBytes(content));
+            }
+        }
+        return stream.ToArray();
+    }
+
+    [Fact]
+    public void PortableAndSingleFileBindingsPickTheirOwnAssets()
+    {
+        GitHubBinding md3Portable = Binding(b =>
+        {
+            b.Repository = "zzyoxml/md3Music";
+            b.Name = "md3Music";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = @"D:\Apps\md3Music";
+        });
+        GitHubRelease md3Release = Release("v6.5.0", assets:
+        [
+            "MD3Music-6.5.0-apple-music-arm64-v8a.apk",
+            "MD3Music-6.5.0-symbols.zip",
+            "md3music-windows-6.5.0.zip",
+        ]);
+        GitHubFeedEntry portable = GitHubFeed.Resolve(md3Portable, [md3Release]);
+        Assert.True(portable.Installable);
+        Assert.Equal("md3music-windows-6.5.0.zip", portable.Asset!.Name);
+
+        // The default installer binding still refuses a release that only ships a portable archive.
+        GitHubFeedEntry installer = GitHubFeed.Resolve(Binding(b => b.Name = "md3Music"), [md3Release]);
+        Assert.False(installer.Installable);
+        Assert.Contains(".zip", installer.Problem);
+
+        // No standalone .exe asset in this release: single-file mode reports a problem.
+        GitHubFeedEntry singleOnMd3 = GitHubFeed.Resolve(Binding(b =>
+        {
+            b.Repository = "zzyoxml/md3Music";
+            b.Name = "md3Music";
+            b.InstallKind = GitHubInstallModes.SingleFile;
+            b.InstallPath = @"D:\Apps\md3Music.exe";
+        }), [md3Release]);
+        Assert.False(singleOnMd3.Installable);
+        Assert.NotNull(singleOnMd3.Problem);
+
+        GitHubRelease paviseRelease = Release("v3.4.0.1", assets:
+        [
+            "Pavise-3.4.0.1.zip",
+            "Pavise.exe",
+            "RELEASE-NOTES-3.4.0.1.en.md",
+            "SHA256SUMS.txt",
+            "stable.json",
+        ]);
+        GitHubBinding paviseSingle = Binding(b =>
+        {
+            b.Repository = "dulaiduwang003/Pavise-Game";
+            b.Name = "Pavise-Game";
+            b.InstallKind = GitHubInstallModes.SingleFile;
+            b.InstallPath = @"D:\Apps\Pavise.exe";
+        });
+        GitHubFeedEntry single = GitHubFeed.Resolve(paviseSingle, [paviseRelease]);
+        Assert.True(single.Installable);
+        Assert.Equal("Pavise.exe", single.Asset!.Name);
+
+        GitHubBinding pavisePortable = Binding(b =>
+        {
+            b.Repository = "dulaiduwang003/Pavise-Game";
+            b.Name = "Pavise-Game";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = @"D:\Apps\Pavise";
+        });
+        GitHubFeedEntry paviseZip = GitHubFeed.Resolve(pavisePortable, [paviseRelease]);
+        Assert.True(paviseZip.Installable);
+        Assert.Equal("Pavise-3.4.0.1.zip", paviseZip.Asset!.Name);
+
+        // An installer .exe is never taken for a single-file program.
+        Assert.Null(AssetMatcher.Select([Asset("Tool-2.0-setup.exe"), Asset("Tool-2.0.msi")], Binding(b => b.InstallKind = GitHubInstallModes.SingleFile)));
+
+        // The new fields survive a save/reload round trip.
+        GitHubBindingStore.Upsert(paviseSingle);
+        GitHubBindingStore.Reload();
+        GitHubBinding reloaded = Assert.Single(GitHubBindingStore.Load());
+        Assert.Equal(GitHubInstallModes.SingleFile, reloaded.InstallKind);
+        Assert.Equal(@"D:\Apps\Pavise.exe", reloaded.InstallPath);
+    }
+
+    [Fact]
+    public async Task PortableUpdateExtractsTheArchiveAndRemembersTheInstalledVersion()
+    {
+        byte[] archive = ZipBytes(
+            ("Other.exe", "other-program"),
+            ("App/Tool.exe", "new-program"),
+            ("App/data/lib.txt", "new-data"));
+        using var server = new StaticFileServer(archive);
+        GitHubRelease release = ServerRelease("v2.0.0", "Tool-2.0.0-win.zip", server, archive);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+
+        string target = Path.Combine(_directory, "apps", "Tool");
+        Directory.CreateDirectory(Path.Combine(target, "App"));
+        File.WriteAllText(Path.Combine(target, "App", "Tool.exe"), "old-program");
+        File.WriteAllText(Path.Combine(target, "App", "keep.txt"), "keep-me");
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = target;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+
+        // Without a receipt the existing folder still counts as installed (version 0 when the
+        // program states none), so the release is offered as an update.
+        IPackage offered = Assert.Single(manager.GetAvailableUpdates(out bool failed));
+        Assert.False(failed);
+        Assert.Equal("2.0.0", offered.NewVersionString);
+
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+        List<string> log = [];
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        Assert.Equal("new-program", File.ReadAllText(Path.Combine(target, "App", "Tool.exe")));
+        Assert.Equal("new-data", File.ReadAllText(Path.Combine(target, "App", "data", "lib.txt")));
+        Assert.Equal("keep-me", File.ReadAllText(Path.Combine(target, "App", "keep.txt")));
+        Assert.True(File.Exists(Path.Combine(target, "Other.exe")));
+
+        GitHubLocalInstall receipt = Assert.IsType<GitHubLocalInstall>(GitHubLocalInstallStore.Find(binding.PackageId));
+        Assert.Equal(GitHubInstallModes.Portable, receipt.Mode);
+        Assert.Equal(target, receipt.Path);
+        Assert.Equal("App/Tool.exe", receipt.Entry);
+        Assert.Equal("2.0.0", receipt.Version);
+        Assert.Equal("2.0.0", manager.FindLocalInstall(binding)!.InstalledVersion);
+        Assert.Empty(manager.GetAvailableUpdates(out _));
+        Assert.Contains(log, line => line.Contains("extracted Tool-2.0.0-win.zip"));
+    }
+
+    [Fact]
+    public async Task SingleFileUpdateReplacesTheConfiguredProgramFile()
+    {
+        byte[] program = Encoding.ASCII.GetBytes("new-program-binary");
+        using var server = new StaticFileServer(program);
+        GitHubRelease release = ServerRelease("v3.4.0.1", "Tool.exe", server, program);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+
+        string target = Path.Combine(_directory, "apps", "Tool.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.WriteAllText(target, "old-program");
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.InstallKind = GitHubInstallModes.SingleFile;
+            b.InstallPath = target;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "3.4.0.1", manager.SourceFor(binding), manager);
+
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update,
+            _ => { }, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Success, verdict);
+        Assert.Equal("new-program-binary", File.ReadAllText(target));
+        GitHubLocalInstall receipt = Assert.IsType<GitHubLocalInstall>(GitHubLocalInstallStore.Find(binding.PackageId));
+        Assert.Equal(GitHubInstallModes.SingleFile, receipt.Mode);
+        Assert.Equal("Tool.exe", receipt.Entry);
+        Assert.Equal("3.4.0.1", receipt.Version);
+        Assert.Equal("3.4.0.1", manager.FindLocalInstall(binding)!.InstalledVersion);
+        Assert.Empty(manager.GetAvailableUpdates(out _));
+    }
+
+    [Fact]
+    public async Task RefusesToUpdateAPortableAppThatIsStillRunning()
+    {
+        byte[] archive = ZipBytes(("App/Tool.exe", "new-program"));
+        using var server = new StaticFileServer(archive);
+        GitHubRelease release = ServerRelease("v2.0.0", "Tool-2.0.0-win.zip", server, archive);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+
+        string target = Path.Combine(_directory, "apps", "Tool");
+        Directory.CreateDirectory(Path.Combine(target, "App"));
+        File.WriteAllText(Path.Combine(target, "App", "Tool.exe"), "old-program");
+        string running = Path.Combine(target, "App", "Tool.exe");
+        LocalAppInstaller.RunningProcessPaths = () => [running];
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = target;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+
+        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
+
+        Assert.Contains("is running", error.Message);
+        Assert.Equal("old-program", File.ReadAllText(Path.Combine(target, "App", "Tool.exe")));
+        Assert.Null(GitHubLocalInstallStore.Find(binding.PackageId));
+    }
+
+    [Fact]
+    public async Task AFailedPortableUpdateRemovesNewFilesAndKeepsExistingOnes()
+    {
+        byte[] archive = ZipBytes(
+            ("App/Tool.exe", "new-program"),
+            ("App/a-new.txt", "new"),
+            ("App/z-locked.txt", "replacement"));
+        using var server = new StaticFileServer(archive);
+        GitHubRelease release = ServerRelease("v2.0.0", "Tool-2.0.0-win.zip", server, archive);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+
+        string target = Path.Combine(_directory, "apps", "Tool");
+        Directory.CreateDirectory(Path.Combine(target, "App"));
+        string locked = Path.Combine(target, "App", "z-locked.txt");
+        File.WriteAllText(locked, "original");
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = target;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+
+        using (FileStream _ = new(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, CancellationToken.None));
+        }
+
+        Assert.False(File.Exists(Path.Combine(target, "App", "a-new.txt")));
+        Assert.Equal("original", File.ReadAllText(locked));
+        Assert.Null(GitHubLocalInstallStore.Find(binding.PackageId));
+    }
+
+    [Fact]
+    public async Task UninstallOfAPortableAppLeavesItsFilesAlone()
+    {
+        string target = Path.Combine(_directory, "apps", "Tool");
+        Directory.CreateDirectory(target);
+        File.WriteAllText(Path.Combine(target, "Tool.exe"), "program");
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = target;
+        });
+        GitHubBindingStore.Upsert(binding);
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "1.0", manager.SourceFor(binding), manager);
+        List<string> log = [];
+
+        OperationVeredict? verdict = await helper.TryPerformAsync(package, new InstallOptions(), OperationType.Uninstall,
+            log.Add, _ => { }, CancellationToken.None);
+
+        Assert.Equal(OperationVeredict.Failure, verdict);
+        Assert.True(File.Exists(Path.Combine(target, "Tool.exe")));
+        Assert.Contains(log, line => line.Contains("does not delete portable apps"));
     }
 }
 #endif

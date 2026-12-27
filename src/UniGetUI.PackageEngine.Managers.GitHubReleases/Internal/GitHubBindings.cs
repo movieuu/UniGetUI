@@ -54,6 +54,18 @@ public sealed class GitHubBinding
     [JsonPropertyName("scope")]
     public string? Scope { get; set; }
 
+    /// <summary>
+    /// How the asset is installed: null/"installer" runs the .msi/.exe installer, "portable"
+    /// extracts a .zip archive into <see cref="InstallPath"/>, "single-file" copies a standalone
+    /// .exe over <see cref="InstallPath"/>.
+    /// </summary>
+    [JsonPropertyName("installKind")]
+    public string? InstallKind { get; set; }
+
+    /// <summary>Target folder (portable) or target .exe path (single-file); ignored for installers.</summary>
+    [JsonPropertyName("installPath")]
+    public string? InstallPath { get; set; }
+
     [JsonPropertyName("autoMatched")]
     public bool AutoMatched { get; set; }
 
@@ -63,6 +75,10 @@ public sealed class GitHubBinding
     /// <summary>The package id UniGetUI shows: the repository, lowercased.</summary>
     [JsonIgnore]
     public string PackageId => Repository.Trim().ToLowerInvariant();
+
+    /// <summary>Whether this binding updates a portable folder or a single-file program instead of running an installer.</summary>
+    [JsonIgnore]
+    public bool IsLocalInstall => GitHubInstallModes.IsLocal(InstallKind);
 
     [JsonIgnore]
     public string Owner => Repository.Split('/') is [var owner, _, ..] ? owner : "";

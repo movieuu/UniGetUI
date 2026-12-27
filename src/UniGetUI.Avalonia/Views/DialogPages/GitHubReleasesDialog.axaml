@@ -59,6 +59,17 @@
                         <TextBlock x:Name="AppLabel" FontSize="12" Opacity="0.75"/>
                         <TextBox x:Name="AppFilterBox" MinHeight="32"/>
                         <ComboBox x:Name="AppCombo" HorizontalAlignment="Stretch" MinHeight="32"/>
+                        <TextBlock x:Name="InstallKindLabel" FontSize="12" Opacity="0.75" Margin="0,4,0,0"/>
+                        <ComboBox x:Name="InstallKindCombo" HorizontalAlignment="Stretch" MinHeight="32"/>
+                        <StackPanel x:Name="InstallPathPanel" Spacing="4" IsVisible="False">
+                            <TextBlock x:Name="InstallPathLabel" FontSize="12" Opacity="0.75"/>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                <TextBox x:Name="InstallPathBox" Grid.Column="0" MinHeight="32"/>
+                                <Button x:Name="BrowsePathButton" Grid.Column="1" Classes="secondary-action" Height="32"
+                                        HorizontalContentAlignment="Center"/>
+                            </Grid>
+                            <TextBlock x:Name="InstallPathHint" TextWrapping="Wrap" FontSize="12" Opacity="0.7"/>
+                        </StackPanel>
                         <TextBlock x:Name="RepoLabel" FontSize="12" Opacity="0.75" Margin="0,4,0,0"/>
                         <TextBox x:Name="RepoBox" MinHeight="32"/>
                         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
@@ -86,7 +97,7 @@
                         <CheckBox x:Name="PreReleaseCheck"/>
                         <CheckBox x:Name="UnsignedCheck"/>
 
-                        <StackPanel Spacing="4">
+                        <StackPanel x:Name="SilentArgsPanel" Spacing="4">
                             <TextBlock x:Name="InstallArgsLabel" FontSize="12" Opacity="0.75"/>
                             <TextBox x:Name="InstallArgsBox" MinHeight="32"/>
                             <TextBlock x:Name="UninstallArgsLabel" FontSize="12" Opacity="0.75"/>

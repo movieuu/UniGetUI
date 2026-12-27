@@ -55,7 +55,11 @@ internal sealed class GitHubDetailsHelper : BasePkgDetailsHelper
 
     protected override IReadOnlyList<Uri> GetScreenshots_UnSafe(IPackage package) => [];
 
-    protected override string? GetInstallLocation_UnSafe(IPackage package) => null;
+    protected override string? GetInstallLocation_UnSafe(IPackage package)
+    {
+        GitHubBinding? binding = _manager.FindBinding(package.Id);
+        return binding is { IsLocalInstall: true } ? binding.InstallPath : null;
+    }
 
     protected override IReadOnlyList<string> GetInstallableVersions_UnSafe(IPackage package)
     {

@@ -63,6 +63,17 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
         if (!entry.Installable)
             throw new InvalidOperationException(entry.Problem ?? $"GitHub does not publish a Windows installer for {binding.Repository}.");
 
+        if (binding.IsLocalInstall)
+        {
+            // Portable folder / single-file program: no installer runs, the verified asset is
+            // extracted or copied over the path the user configured.
+            log($"Using {entry.Asset!.Name} from {binding.Repository} release {entry.Release!.TagName}.");
+            OperationVeredict localVerdict = await LocalAppInstaller.ApplyAsync(entry, log, progress, cancellationToken);
+            if (localVerdict == OperationVeredict.Success)
+                _manager.InvalidateInstalledPackages();
+            return localVerdict;
+        }
+
         WinFeedItem item = _manager.BuildFeedItem(entry);
         log($"Using {entry.Asset!.Name} from {binding.Repository} release {entry.Release!.TagName}.");
         if (string.IsNullOrWhiteSpace(binding.InstallArguments)
@@ -129,6 +140,14 @@ internal sealed class GitHubOperationHelper : BasePkgOperationHelper, IManagedPa
         if (binding is null)
         {
             log($"{package.Name} is no longer bound to a GitHub repository.");
+            return OperationVeredict.Failure;
+        }
+        if (binding.IsLocalInstall)
+        {
+            // UniGetUI never deletes a folder or file the user chose: removing a portable app is
+            // left to the user, so an accidental uninstall cannot wipe personal files.
+            log($"{package.Name} is a {(GitHubInstallModes.Normalize(binding.InstallKind) == GitHubInstallModes.Portable ? "portable folder" : "single-file program")} at {binding.InstallPath}. "
+                + "UniGetUI does not delete portable apps: remove it yourself, then remove this repository from the tracked list.");
             return OperationVeredict.Failure;
         }
         if (_manager.FindInstalled(binding) is not { } installed)

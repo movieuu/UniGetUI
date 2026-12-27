@@ -181,7 +181,7 @@ public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
             return new GitHubBindingPreview(true, repository, info, entry.Version, entry.Release?.TagName,
                 entry.Release?.Name, entry.Release?.Body, entry.Release?.HtmlUrl, entry.Release?.PublishedAt,
                 entry.Release?.Prerelease is true, entry.Asset, entry.Problem,
-                AssetMatcher.WindowsInstallers(assets, AssetMatcher.ResolveArchitecture(binding.Architecture)), assets, null,
+                AssetMatcher.AssetsForMode(assets, binding.InstallKind, AssetMatcher.ResolveArchitecture(binding.Architecture)), assets, null,
                 snapshot.Stale ? snapshot.FetchedAt : null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || ex is TaskCanceledException)
@@ -195,16 +195,76 @@ public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
     public GitHubBindingStatus GetBindingStatus(GitHubBinding binding)
     {
         GitHubFeedEntry entry = Resolve(binding);
-        (ArpEntry Entry, string InstalledVersion)? installed = FindInstalled(binding);
-        bool hasUpdate = installed is not null && entry.Installable
-            && GitHubVersion.Compare(entry.Version, installed.Value.InstalledVersion) is > 0;
+        string? installedVersion = binding.IsLocalInstall
+            ? FindLocalInstall(binding)?.InstalledVersion
+            : FindInstalled(binding)?.InstalledVersion;
+        bool hasUpdate = installedVersion is not null && entry.Installable
+            && GitHubVersion.Compare(entry.Version, installedVersion) is > 0;
         return new GitHubBindingStatus(
-            installed?.InstalledVersion,
+            installedVersion,
             entry.Installable ? entry.Version : null,
             hasUpdate,
             entry.Problem,
             entry.Asset?.Name,
             entry.CachedFrom);
+    }
+
+    /// <summary>
+    /// A portable folder or single-file program a binding updates: it is installed when the
+    /// configured path exists. Its version comes from the receipt UniGetUI wrote after the last
+    /// update, or, for a copy the user already had, from the program's own version resource.
+    /// </summary>
+    internal GitHubLocalInstallState? FindLocalInstall(GitHubBinding binding)
+    {
+        if (!binding.IsLocalInstall)
+            return null;
+        string raw = binding.InstallPath?.Trim() ?? "";
+        if (raw.Length == 0 || !Path.IsPathFullyQualified(raw))
+            return null;
+        string path = Path.GetFullPath(raw);
+        string mode = GitHubInstallModes.Normalize(binding.InstallKind);
+        if (mode == GitHubInstallModes.SingleFile)
+        {
+            if (!File.Exists(path))
+                return null;
+        }
+        else if (!Directory.Exists(path))
+        {
+            return null;
+        }
+
+        GitHubLocalInstall? receipt = GitHubLocalInstallStore.Find(binding.PackageId);
+        string? version = receipt is not null
+            && string.Equals(receipt.Mode, mode, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(SafeFullPath(receipt.Path), path, StringComparison.OrdinalIgnoreCase)
+            && receipt.Version.Length > 0
+                ? receipt.Version
+                : null;
+        version ??= ReadLocalVersion(binding, mode, path, receipt);
+        return new GitHubLocalInstallState(version ?? "0", path, mode);
+    }
+
+    private static string SafeFullPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return "";
+        try { return Path.GetFullPath(path.Trim()); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return ""; }
+    }
+
+    private static string? ReadLocalVersion(GitHubBinding binding, string mode, string path, GitHubLocalInstall? receipt)
+    {
+        if (mode == GitHubInstallModes.SingleFile)
+            return LocalAppInstaller.ReadExecutableVersion(path);
+        if (!string.IsNullOrWhiteSpace(receipt?.Entry))
+        {
+            string recorded = Path.Combine(path, receipt.Entry.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(recorded) && LocalAppInstaller.ReadExecutableVersion(recorded) is { } recordedVersion)
+                return recordedVersion;
+        }
+        if (LocalAppInstaller.FindMainExecutable(path, binding) is { } entry)
+            return LocalAppInstaller.ReadExecutableVersion(Path.Combine(path, entry.Replace('/', Path.DirectorySeparatorChar)));
+        return null;
     }
 
     internal GitHubBinding? FindBinding(string packageId) => GitHubBindingStore.FindByPackageId(packageId);
@@ -283,6 +343,9 @@ public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
     /// </summary>
     internal (ArpEntry Entry, string InstalledVersion)? FindInstalled(GitHubBinding binding, IReadOnlyList<ArpEntry>? entries = null)
     {
+        // A portable folder or single-file binding is tracked by its path, never by Apps and Features.
+        if (binding.IsLocalInstall)
+            return null;
         entries ??= ArpEntries.Read();
         ArpEntry? entry = null;
         if (!string.IsNullOrWhiteSpace(binding.UninstallKey))
@@ -391,6 +454,16 @@ public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
         List<Package> packages = [];
         foreach (GitHubFeedEntry entry in entries)
         {
+            if (entry.Binding.IsLocalInstall)
+            {
+                if (FindLocalInstall(entry.Binding) is not { } local)
+                    continue;
+                packages.Add(new Package(entry.Binding.Name, entry.Binding.PackageId, local.InstalledVersion, SourceFor(entry.Binding), this)
+                {
+                    InstallLocation = local.Mode == GitHubInstallModes.Portable ? local.Path : Path.GetDirectoryName(local.Path),
+                });
+                continue;
+            }
             if (FindInstalled(entry.Binding, arpEntries) is not { } installed)
                 continue;
             packages.Add(new Package(entry.Binding.Name, entry.Binding.PackageId, installed.InstalledVersion, SourceFor(entry.Binding), this)
@@ -412,11 +485,14 @@ public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
         {
             if (!entry.Installable)
                 continue;
-            if (FindInstalled(entry.Binding, arpEntries) is not { } installed)
+            string? installedVersion = entry.Binding.IsLocalInstall
+                ? FindLocalInstall(entry.Binding)?.InstalledVersion
+                : FindInstalled(entry.Binding, arpEntries)?.InstalledVersion;
+            if (installedVersion is null)
                 continue;
-            if (GitHubVersion.Compare(entry.Version, installed.InstalledVersion) is > 0)
+            if (GitHubVersion.Compare(entry.Version, installedVersion) is > 0)
             {
-                updates.Add(new Package(entry.Binding.Name, entry.Binding.PackageId, installed.InstalledVersion,
+                updates.Add(new Package(entry.Binding.Name, entry.Binding.PackageId, installedVersion,
                     entry.Version, SourceFor(entry.Binding), this));
             }
         }

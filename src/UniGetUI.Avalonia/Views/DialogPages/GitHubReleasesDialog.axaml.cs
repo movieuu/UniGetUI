@@ -2,7 +2,9 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using UniGetUI.Avalonia.Infrastructure;
 using UniGetUI.Core.Logging;
 using UniGetUI.Core.Tools;
 using UniGetUI.PackageEngine;
@@ -51,6 +53,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private bool _bindingSelected;
     private bool _updatingBulk;
     private int _bulkSavedCount;
+    private string _installKind = GitHubInstallModes.Installer;
     private CancellationTokenSource? _autoCheckCts;
     private readonly List<SuggestionRow> _suggestionRows = [];
 
@@ -95,7 +98,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
     private void ApplyLabels()
     {
         Title = T("GitHub Releases");
-        IntroText.Text = T("Track apps from the GitHub releases of their repositories. Bind an installed app to its repository; UniGetUI then picks the Windows installer of each new release and installs it like any other update.");
+        IntroText.Text = T("Track apps from the GitHub releases of their repositories. Bind an installed app to its repository; UniGetUI then picks the Windows installer of each new release and installs it like any other update. Portable folders (ZIP archives) and single-file programs (standalone EXEs) can be tracked too: choose how the app is installed and point to its folder or program file.");
 
         TokenHeading.Text = T("GitHub access token (optional)");
         TokenHint.Text = T("Without a token GitHub allows 60 requests per hour; a fine-grained token with read-only access to public repositories raises the limit to 5000. The token is kept in Windows Credential Manager.");
@@ -112,6 +115,21 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
 
         AppLabel.Text = T("Installed app");
         AppFilterBox.Watermark = T("Filter installed apps");
+        InstallKindLabel.Text = T("How this app is installed");
+        _updating = true;
+        try
+        {
+            InstallKindCombo.Items.Clear();
+            InstallKindCombo.Items.Add(T("Windows installer (MSI / EXE)"));
+            InstallKindCombo.Items.Add(T("Portable folder (ZIP archive)"));
+            InstallKindCombo.Items.Add(T("Single-file program (EXE)"));
+            InstallKindCombo.SelectedIndex = 0;
+        }
+        finally
+        {
+            _updating = false;
+        }
+        BrowsePathButton.Content = T("Browse…");
         RepoLabel.Text = T("GitHub repository");
         RepoBox.Watermark = "https://github.com/owner/repo";
         SearchButton.Content = T("Search GitHub");
@@ -144,6 +162,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         SearchButton.Click += async (_, _) => await SearchRepositoriesAsync();
         CheckButton.Click += async (_, _) => await CheckAsync();
         AssetCombo.SelectionChanged += (_, _) => OnAssetChanged();
+        InstallKindCombo.SelectionChanged += async (_, _) => await OnInstallKindChangedAsync();
+        BrowsePathButton.Click += async (_, _) => await BrowseInstallPathAsync();
         PreReleaseCheck.IsCheckedChanged += (_, _) => OnOptionChanged();
         UnsignedCheck.IsCheckedChanged += (_, _) => OnOptionChanged();
         SaveBindingButton.Click += async (_, _) => await SaveAsync();
@@ -422,9 +442,22 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         });
 
         List<string> parts = [];
-        parts.Add(status.InstalledVersion is { Length: > 0 } installed
-            ? T("Installed version: {0}", installed)
-            : T("Not found in Apps and Features"));
+        if (binding.IsLocalInstall)
+        {
+            string modeLabel = GitHubInstallModes.Normalize(binding.InstallKind) == GitHubInstallModes.Portable
+                ? T("Portable folder")
+                : T("Single-file program");
+            parts.Add(binding.InstallPath is { Length: > 0 } localPath ? $"{modeLabel}: {localPath}" : modeLabel);
+            parts.Add(status.InstalledVersion is { Length: > 0 } localInstalled
+                ? T("Installed version: {0}", localInstalled)
+                : T("Not installed at this path yet"));
+        }
+        else
+        {
+            parts.Add(status.InstalledVersion is { Length: > 0 } installed
+                ? T("Installed version: {0}", installed)
+                : T("Not found in Apps and Features"));
+        }
         if (status.LatestVersion is { Length: > 0 } latest)
             parts.Add(T("Latest release: {0}", latest));
         if (status.HasUpdate)
@@ -750,6 +783,9 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         try
         {
             RepoBox.Text = "https://github.com/" + binding.Repository;
+            _installKind = GitHubInstallModes.Normalize(binding.InstallKind);
+            InstallKindCombo.SelectedIndex = IndexOfInstallKind(_installKind);
+            InstallPathBox.Text = binding.InstallPath ?? "";
             PreReleaseCheck.IsChecked = binding.Channel == "pre-release";
             UnsignedCheck.IsChecked = binding.AllowUnsigned;
             InstallArgsBox.Text = binding.InstallArguments ?? "";
@@ -759,6 +795,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         {
             _updating = false;
         }
+        ApplyInstallKindUi();
         InvalidatePreview();
         ClearSearch();
         FormHeading.Text = $"{T("Edit binding")} — {binding.Repository}";
@@ -786,6 +823,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         _assetExtension = null;
         _assetSelectionDirty = false;
         _assetOptionOffset = 1;
+        _installKind = GitHubInstallModes.Installer;
         _checkSequence++;
         CheckButton.IsEnabled = true;
         _updating = true;
@@ -793,6 +831,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         {
             AppFilterBox.Text = "";
             RepoBox.Text = "";
+            InstallKindCombo.SelectedIndex = 0;
+            InstallPathBox.Text = "";
             PreReleaseCheck.IsChecked = false;
             UnsignedCheck.IsChecked = false;
             InstallArgsBox.Text = "";
@@ -802,6 +842,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         {
             _updating = false;
         }
+        ApplyInstallKindUi();
         AppCombo.SelectedIndex = -1;
         PreviewPanel.IsVisible = false;
         ClearSearch();
@@ -986,6 +1027,87 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         TokenStatus.Text = T("No token stored. GitHub requests are limited to 60 per hour.");
     }
 
+    private static int IndexOfInstallKind(string? kind) => GitHubInstallModes.Normalize(kind) switch
+    {
+        GitHubInstallModes.Portable => 1,
+        GitHubInstallModes.SingleFile => 2,
+        _ => 0,
+    };
+
+    private static string InstallKindAt(int index) => index switch
+    {
+        1 => GitHubInstallModes.Portable,
+        2 => GitHubInstallModes.SingleFile,
+        _ => GitHubInstallModes.Installer,
+    };
+
+    // Shows the install-location row and hides the installer-only silent switches for portable
+    // folders and single-file programs, and labels the row for the selected mode.
+    private void ApplyInstallKindUi()
+    {
+        bool local = GitHubInstallModes.IsLocal(_installKind);
+        bool portable = _installKind == GitHubInstallModes.Portable;
+        InstallPathPanel.IsVisible = local;
+        SilentArgsPanel.IsVisible = !local;
+        InstallPathLabel.Text = portable
+            ? T("Install folder (the archive is extracted into this folder)")
+            : T("Program file (.exe)");
+        InstallPathBox.Watermark = portable ? @"D:\Apps\MyApp" : @"D:\Apps\MyApp.exe";
+        InstallPathHint.Text = portable
+            ? T("Point this to the folder that holds the program. New releases replace the files inside it; other files in the folder are left alone.")
+            : T("Point this to the program's .exe. New releases replace that file. Close the program before updating.");
+    }
+
+    private async Task OnInstallKindChangedAsync()
+    {
+        if (_updating)
+            return;
+        string kind = InstallKindAt(InstallKindCombo.SelectedIndex);
+        if (kind == _installKind)
+            return;
+        _installKind = kind;
+        ApplyInstallKindUi();
+        InvalidatePreview();
+        if (GitHubBinding.TryParseRepository(RepoBox.Text?.Trim(), out _))
+            await CheckAsync();
+    }
+
+    private async Task BrowseInstallPathAsync()
+    {
+        if (TopLevel.GetTopLevel(this) is not { } top)
+            return;
+        try
+        {
+            if (_installKind == GitHubInstallModes.Portable)
+            {
+                IReadOnlyList<IStorageFolder> folders = await NativePickerTracker.Track(
+                    top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                    {
+                        AllowMultiple = false,
+                        Title = T("Choose the portable app's folder"),
+                    }));
+                if (folders.Count > 0 && folders[0].TryGetLocalPath() is { Length: > 0 } folder)
+                    InstallPathBox.Text = folder;
+            }
+            else
+            {
+                IReadOnlyList<IStorageFile> files = await NativePickerTracker.Track(
+                    top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                    {
+                        AllowMultiple = false,
+                        Title = T("Choose the program's .exe"),
+                        FileTypeFilter = [new FilePickerFileType(T("Programs")) { Patterns = ["*.exe"] }],
+                    }));
+                if (files.Count > 0 && files[0].TryGetLocalPath() is { Length: > 0 } file)
+                    InstallPathBox.Text = file;
+            }
+        }
+        catch (Exception ex)
+        {
+            CheckStatus.Text = ex.Message;
+        }
+    }
+
     private GitHubBinding BuildDraft(string repository)
     {
         InstalledAppInfo? app = SelectedApp();
@@ -994,28 +1116,32 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         GitHubBinding? existing = sameRepository ? _editing : null;
         bool autoMatched = existing?.AutoMatched
             ?? (_fromSuggestion && string.Equals(_suggestedRepository, repository, StringComparison.OrdinalIgnoreCase));
+        bool local = GitHubInstallModes.IsLocal(_installKind);
+        string fallbackName = repository.Split('/') is [_, var repoName, ..] && repoName.Length > 0 ? repoName : repository;
         return new GitHubBinding
         {
             Repository = repository,
-            Name = existing is { Name.Length: > 0 } ? existing.Name : app?.DisplayName ?? repository,
-            UninstallKey = app?.Key ?? existing?.UninstallKey,
-            UninstallPerMachine = app?.PerMachine ?? existing?.UninstallPerMachine,
+            Name = existing is { Name.Length: > 0 } ? existing.Name : app?.DisplayName ?? fallbackName,
+            UninstallKey = local ? null : app?.Key ?? existing?.UninstallKey,
+            UninstallPerMachine = local ? null : app?.PerMachine ?? existing?.UninstallPerMachine,
             Publisher = app?.Publisher ?? existing?.Publisher,
             AssetPattern = _assetOverride,
             AssetPatternMode = _assetOverrideMode,
             AssetExtension = _assetExtension,
             Channel = PreReleaseCheck.IsChecked == true ? "pre-release" : "stable",
             AllowUnsigned = UnsignedCheck.IsChecked == true,
-            InstallArguments = NullIfEmpty(InstallArgsBox.Text),
-            UninstallArguments = NullIfEmpty(UninstallArgsBox.Text),
-            Scope = app is not null ? (app.PerMachine ? "machine" : "user") : existing?.Scope,
+            InstallArguments = local ? null : NullIfEmpty(InstallArgsBox.Text),
+            UninstallArguments = local ? null : NullIfEmpty(UninstallArgsBox.Text),
+            Scope = local ? null : app is not null ? (app.PerMachine ? "machine" : "user") : existing?.Scope,
+            InstallKind = local ? _installKind : null,
+            InstallPath = local ? NullIfEmpty(InstallPathBox.Text) : null,
             AutoMatched = autoMatched,
             AddedAt = existing?.AddedAt ?? DateTimeOffset.UtcNow.ToString("O"),
         };
     }
 
     private static string PreviewSignature(GitHubBinding binding) =>
-        $"{binding.Repository}|{binding.Channel}|{binding.Architecture}|{binding.AssetExtension}";
+        $"{binding.Repository}|{binding.Channel}|{binding.Architecture}|{binding.AssetExtension}|{GitHubInstallModes.Normalize(binding.InstallKind)}";
 
     private async Task CheckAsync()
     {
@@ -1093,6 +1219,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             AssetPattern = _assetOverride,
             AssetPatternMode = _assetOverrideMode,
             AssetExtension = _assetExtension,
+            InstallKind = _installKind,
         });
     }
 
@@ -1138,9 +1265,14 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                     ? T("No asset with the extension {0} matches this computer. Pick another one in the binding.", _assetExtension!)
                     : T("No asset matches this computer. Pick one in the binding.");
         }
-        else if (!AssetMatcher.IsSupportedInstaller(selected.Name))
+        else if (!AssetMatcher.IsAssetForMode(selected.Name, _installKind))
         {
-            problem = T("{0} is not an .exe or .msi installer. Portable archives are not supported.", selected.Name);
+            problem = GitHubInstallModes.Normalize(_installKind) switch
+            {
+                GitHubInstallModes.Portable => T("{0} is not a .zip archive. Pick a portable archive or switch how this app is installed.", selected.Name),
+                GitHubInstallModes.SingleFile => T("{0} is not a standalone .exe program. Pick another asset or switch how this app is installed.", selected.Name),
+                _ => T("{0} is not an .exe or .msi installer. Pick another asset or switch how this app is installed.", selected.Name),
+            };
         }
         else
         {
@@ -1255,7 +1387,12 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
             ? hasRule
                 ? T("The selected rule matches no asset in this release. Pick another one or check again.")
                 : T("No asset is selected yet. Pick one above.")
-            : T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size));
+            : GitHubInstallModes.Normalize(_installKind) switch
+            {
+                GitHubInstallModes.Portable => T("UniGetUI will download {0} ({1}) and extract it into the install folder.", selected.Name, FormatSize(selected.Size)),
+                GitHubInstallModes.SingleFile => T("UniGetUI will download {0} ({1}) and replace the program file with it.", selected.Name, FormatSize(selected.Size)),
+                _ => T("UniGetUI will download and run {0} ({1}).", selected.Name, FormatSize(selected.Size)),
+            };
     }
 
     private async Task SearchRepositoriesAsync()
@@ -1369,7 +1506,24 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         }
         bool sameRepository = _editing is not null
             && string.Equals(_editing.Repository, _preview.Repository, StringComparison.OrdinalIgnoreCase);
-        if (SelectedApp() is null && !(sameRepository && _editing!.UninstallKey is not null))
+        bool localInstall = GitHubInstallModes.IsLocal(_installKind);
+        if (localInstall)
+        {
+            string installPath = InstallPathBox.Text?.Trim() ?? "";
+            if (installPath.Length == 0 || !Path.IsPathFullyQualified(installPath))
+            {
+                CheckStatus.Text = _installKind == GitHubInstallModes.Portable
+                    ? T("Enter the full path of the folder the portable app lives in.")
+                    : T("Enter the full path of the program's .exe file.");
+                return;
+            }
+            if (_installKind == GitHubInstallModes.SingleFile && !installPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                CheckStatus.Text = T("A single-file program must be an .exe file.");
+                return;
+            }
+        }
+        else if (SelectedApp() is null && !(sameRepository && _editing!.UninstallKey is not null))
         {
             CheckStatus.Text = T("Choose the installed app this repository updates.");
             return;

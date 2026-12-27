@@ -18,8 +18,16 @@ public static class AssetMatcher
     private static readonly string[] WindowsInstallerExtensions = [".msi", ".exe"];
 
     // Ranked: when a release offers several formats, the earlier one wins. Portable archives
-    // (.zip) are intentionally absent: this manager only installs native Windows installers.
+    // (.zip) are intentionally absent: installer bindings only run native Windows installers.
     private static readonly string[] WindowsFormats = [".msi", ".exe"];
+
+    // A portable release archive is a .zip that is not a symbols/debug/source bundle.
+    private static readonly Regex PortableExcludedWords = WordBoundary(
+        ["symbols", "symbol", "sources", "source", "src", "debug", "pdb", "checksum", "sha256sums"]);
+
+    // An .exe asset that is an installer rather than the standalone program itself.
+    private static readonly Regex InstallerWords = WordBoundary(
+        ["setup", "installer", "install", "unins", "uninstall", "web", "online"]);
 
     private static readonly Dictionary<string, string[]> ArchAliases = new(StringComparer.Ordinal)
     {
@@ -79,6 +87,72 @@ public static class AssetMatcher
 
     public static bool IsSupportedInstaller(string name) =>
         WindowsInstallerExtensions.Any(extension => name.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether the named asset fits the binding's install mode (installer, portable folder or single file).</summary>
+    public static bool IsAssetForMode(string name, string? mode) => GitHubInstallModes.Normalize(mode) switch
+    {
+        GitHubInstallModes.Portable => name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase),
+        GitHubInstallModes.SingleFile => name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !InstallerWords.IsMatch(name),
+        _ => IsSupportedInstaller(name),
+    };
+
+    /// <summary>
+    /// Windows portable archives of a release: .zip files that name neither another platform, nor
+    /// an old Windows version, nor a symbols/source bundle, and that fit this computer's
+    /// architecture. Archives that name Windows or "portable" come first.
+    /// </summary>
+    public static IReadOnlyList<ReleaseAsset> PortableArchives(IReadOnlyList<ReleaseAsset> assets, string? architecture = null)
+    {
+        string resolved = ResolveArchitecture(architecture);
+        string[] aliases = ArchAliases.TryGetValue(resolved, out string[]? known) ? known : [resolved];
+        Regex windowsKeyword = WordBoundary(OsKeywords[Windows]);
+        return assets
+            .Where(asset => asset.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                && !IsForeignPlatform(asset.Name)
+                && !IsLegacyWindows(asset.Name)
+                && !PortableExcludedWords.IsMatch(asset.Name)
+                && ArchitectureMatches(asset.Name.ToLowerInvariant(), aliases))
+            .OrderBy(asset => windowsKeyword.IsMatch(asset.Name) ? 0 : 1)
+            .ThenBy(asset => Mentions(asset.Name.ToLowerInvariant(), AllArchitectureAliases).Length > 0 ? 0 : 1)
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Standalone Windows .exe assets of a release: not installers (setup/installer/online...),
+    /// not another platform or old Windows build, and fitting this computer's architecture.
+    /// </summary>
+    public static IReadOnlyList<ReleaseAsset> SingleFileExecutables(IReadOnlyList<ReleaseAsset> assets, string? architecture = null)
+    {
+        string resolved = ResolveArchitecture(architecture);
+        string[] aliases = ArchAliases.TryGetValue(resolved, out string[]? known) ? known : [resolved];
+        return assets
+            .Where(asset => asset.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                && !InstallerWords.IsMatch(asset.Name)
+                && !IsForeignPlatform(asset.Name)
+                && !IsLegacyWindows(asset.Name)
+                && ArchitectureMatches(asset.Name.ToLowerInvariant(), aliases))
+            .ToArray();
+    }
+
+    private static ReleaseAsset? ForSingleFile(IReadOnlyList<ReleaseAsset> assets, string architecture, GitHubBinding binding)
+    {
+        string[] aliases = ArchAliases.TryGetValue(architecture, out string[]? known) ? known : [architecture];
+        string[] preferredStems = [binding.Name.Trim(), binding.RepoName.Trim()];
+        return SingleFileExecutables(assets, architecture)
+            .OrderBy(asset => preferredStems.Any(stem => stem.Length > 0
+                && string.Equals(Path.GetFileNameWithoutExtension(asset.Name), stem, StringComparison.OrdinalIgnoreCase)) ? 0 : 1)
+            .ThenBy(asset => Mentions(asset.Name.ToLowerInvariant(), AllArchitectureAliases).Length > 0 ? 0 : 1)
+            .FirstOrDefault();
+    }
+
+    /// <summary>The assets the binding dialog offers for the binding's install mode.</summary>
+    public static IReadOnlyList<ReleaseAsset> AssetsForMode(IReadOnlyList<ReleaseAsset> assets, string? mode, string? architecture = null) =>
+        GitHubInstallModes.Normalize(mode) switch
+        {
+            GitHubInstallModes.Portable => PortableArchives(assets, architecture),
+            GitHubInstallModes.SingleFile => SingleFileExecutables(assets, architecture),
+            _ => WindowsInstallers(assets, architecture),
+        };
 
     /// <summary>Whether an asset name states an operating system other than Windows.</summary>
     public static bool IsForeignPlatform(string name) => ForeignOsKeyword.IsMatch(name);
@@ -362,7 +436,12 @@ public static class AssetMatcher
         }
         if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
             return ForExtension(assets, binding.AssetExtension, architecture);
-        return ForPlatform(assets, architecture, PreferredExtensionFor(binding));
+        return GitHubInstallModes.Normalize(binding.InstallKind) switch
+        {
+            GitHubInstallModes.Portable => PortableArchives(assets, architecture).FirstOrDefault(),
+            GitHubInstallModes.SingleFile => ForSingleFile(assets, architecture, binding),
+            _ => ForPlatform(assets, architecture, PreferredExtensionFor(binding)),
+        };
     }
 
     /// <summary>

@@ -111,6 +111,7 @@ public sealed class GitHubUser
 
 [JsonSourceGenerationOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(GitHubBinding[]))]
+[JsonSerializable(typeof(GitHubLocalInstall[]))]
 [JsonSerializable(typeof(GitHubWinGetEntry[]))]
 [JsonSerializable(typeof(GitHubRelease[]))]
 [JsonSerializable(typeof(GitHubRepoInfo))]

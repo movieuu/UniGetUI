@@ -106,12 +106,17 @@ internal static class GitHubFeed
                 CoreTools.Translate("The release has no downloadable assets."));
 
         ReleaseAsset? asset = AssetMatcher.Select(assets, binding);
+        string mode = GitHubInstallModes.Normalize(binding.InstallKind);
         if (asset is null)
         {
             string architecture = AssetMatcher.ResolveArchitecture(binding.Architecture);
             string problem;
             if (!string.IsNullOrWhiteSpace(binding.AssetPattern))
                 problem = CoreTools.Translate("No asset matches the pattern \"{0}\". Pick another one in the binding.", binding.AssetPattern);
+            else if (mode == GitHubInstallModes.Portable)
+                problem = CoreTools.Translate("This release has no portable Windows .zip archive for this computer. Pick another asset in the binding.");
+            else if (mode == GitHubInstallModes.SingleFile)
+                problem = CoreTools.Translate("This release has no standalone Windows .exe for this computer. Pick another asset in the binding.");
             else if (AssetMatcher.WindowsInstallers(assets, architecture).Count == 0
                 && AssetMatcher.LegacyWindowsInstallers(assets, architecture).Count > 0)
                 problem = CoreTools.Translate(
@@ -119,15 +124,15 @@ internal static class GitHubFeed
             else if (!string.IsNullOrWhiteSpace(binding.AssetExtension))
                 problem = CoreTools.Translate("No asset with the extension {0} matches this computer. Pick another one in the binding.", binding.AssetExtension);
             else if (assets.Any(candidate => candidate.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)))
-                problem = CoreTools.Translate("This release only publishes portable .zip archives; UniGetUI can only install .exe or .msi packages.");
+                problem = CoreTools.Translate("This release only publishes portable .zip archives; switch the binding to \"Portable folder\" to update it.");
             else
                 problem = CoreTools.Translate("No asset matches this computer. Pick one in the binding.");
             return new GitHubFeedEntry(binding, release, version, null, problem);
         }
-        if (!AssetMatcher.IsSupportedInstaller(asset.Name))
+        if (!AssetMatcher.IsAssetForMode(asset.Name, binding.InstallKind))
         {
             return new GitHubFeedEntry(binding, release, version, asset,
-                CoreTools.Translate("{0} is not an .exe or .msi installer. Portable archives are not supported.", asset.Name));
+                CoreTools.Translate("{0} does not fit how this binding installs the app. Pick another asset in the binding.", asset.Name));
         }
         return new GitHubFeedEntry(binding, release, version, asset, null);
     }
