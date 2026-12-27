@@ -26,6 +26,7 @@ public sealed class GitHubReleasesTests : IDisposable
     private readonly string _directory = Path.Combine(Path.GetTempPath(), nameof(GitHubReleasesTests), Guid.NewGuid().ToString("N"));
     private readonly Func<bool> _originalGlobalAllowUnsigned;
     private readonly Func<IReadOnlyList<string>> _originalRunningProcessPaths;
+    private readonly Action? _originalOnPortableFileCopied;
 
     public GitHubReleasesTests()
     {
@@ -36,6 +37,8 @@ public sealed class GitHubReleasesTests : IDisposable
         GitHubLocalInstallStore.Reload();
         _originalRunningProcessPaths = LocalAppInstaller.RunningProcessPaths;
         LocalAppInstaller.RunningProcessPaths = () => [];
+        _originalOnPortableFileCopied = LocalAppInstaller.OnPortableFileCopied;
+        LocalAppInstaller.OnPortableFileCopied = null;
         // The global unsigned switch is stubbed instead of written through Settings.Set: the
         // settings files live in a process-wide directory override shared with parallel test
         // classes, so a test that toggled the real key could delete or recreate the user's own
@@ -53,6 +56,7 @@ public sealed class GitHubReleasesTests : IDisposable
         GitHubLocalInstallStore.TestPathOverride = null;
         GitHubLocalInstallStore.Reload();
         LocalAppInstaller.RunningProcessPaths = _originalRunningProcessPaths;
+        LocalAppInstaller.OnPortableFileCopied = _originalOnPortableFileCopied;
         GitHubWinGetCache.TestPathOverride = null;
         GitHubOperationHelper.GlobalAllowUnsigned = _originalGlobalAllowUnsigned;
         GitHubBindingStore.Reload();
@@ -2366,6 +2370,76 @@ public sealed class GitHubReleasesTests : IDisposable
         Assert.Equal(OperationVeredict.Failure, verdict);
         Assert.True(File.Exists(Path.Combine(target, "Tool.exe")));
         Assert.Contains(log, line => line.Contains("does not delete portable apps"));
+    }
+
+    [Fact]
+    public async Task CancellingAPortableUpdateRestoresTheFilesItAlreadyReplaced()
+    {
+        byte[] archive = ZipBytes(("App/Tool.exe", "new-program"), ("App/a.txt", "new-a"), ("App/b.txt", "new-b"));
+        using var server = new StaticFileServer(archive);
+        GitHubRelease release = ServerRelease("v2.0.0", "Tool-2.0.0-win.zip", server, archive);
+        GitHubClient.HandlerFactory = () => new StubHandler(_ => JsonResponse([release]));
+
+        string target = Path.Combine(_directory, "apps", "Tool");
+        Directory.CreateDirectory(Path.Combine(target, "App"));
+        File.WriteAllText(Path.Combine(target, "App", "a.txt"), "old-a");
+        File.WriteAllText(Path.Combine(target, "App", "b.txt"), "old-b");
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "owner/repo";
+            b.Name = "Tool";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = target;
+        });
+        GitHubBindingStore.Upsert(binding);
+        ArpEntries.Source = () => [];
+        GitHubReleases manager = new();
+        manager.Initialize();
+        GitHubOperationHelper helper = new(manager);
+        Package package = new("Tool", binding.PackageId, "1.0", "2.0.0", manager.SourceFor(binding), manager);
+
+        // Cancel as soon as the first file has been copied: the files replaced so far must be
+        // put back, and no receipt may be written.
+        using CancellationTokenSource cancellation = new();
+        LocalAppInstaller.OnPortableFileCopied = () => cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            helper.TryPerformAsync(package, new InstallOptions(), OperationType.Update, _ => { }, _ => { }, cancellation.Token));
+
+        Assert.Equal("old-a", File.ReadAllText(Path.Combine(target, "App", "a.txt")));
+        Assert.Equal("old-b", File.ReadAllText(Path.Combine(target, "App", "b.txt")));
+        Assert.False(File.Exists(Path.Combine(target, "App", "Tool.exe")));
+        Assert.Null(GitHubLocalInstallStore.Find(binding.PackageId));
+    }
+
+    [Fact]
+    public void PortableVersionSkipsAZeroVersionLauncherNextToTheRealProgram()
+    {
+        string target = Path.Combine(_directory, "apps", "md3Music");
+        Directory.CreateDirectory(Path.Combine(target, "App"));
+        // A launcher without a usable version resource next to the real program (as md3Music ships).
+        File.WriteAllText(Path.Combine(target, "md3Music.exe"), "launcher-shell");
+        string realProgram = Path.Combine(target, "App", "md3Music.exe");
+        File.WriteAllBytes(realProgram, File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe")));
+        string? expected = LocalAppInstaller.ReadExecutableVersion(realProgram);
+        Assert.NotNull(expected);
+
+        GitHubBinding binding = Binding(b =>
+        {
+            b.Repository = "zzyoxml/md3Music";
+            b.Name = "md3Music";
+            b.InstallKind = GitHubInstallModes.Portable;
+            b.InstallPath = target;
+        });
+        GitHubReleases manager = new();
+        manager.Initialize();
+
+        GitHubLocalInstallState installed = Assert.IsType<GitHubLocalInstallState>(manager.FindLocalInstall(binding));
+        Assert.Equal(expected, installed.InstalledVersion);
+        Assert.NotEqual("0", installed.InstalledVersion);
+        // The shallow launcher is still the first candidate, it just cannot state a version.
+        Assert.Equal("md3Music.exe", LocalAppInstaller.FindMainExecutable(target, binding));
     }
 }
 #endif

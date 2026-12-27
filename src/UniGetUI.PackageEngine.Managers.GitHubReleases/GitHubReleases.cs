@@ -262,9 +262,7 @@ public sealed class GitHubReleases : PackageManager, ICrossManagerPackageAliases
             if (File.Exists(recorded) && LocalAppInstaller.ReadExecutableVersion(recorded) is { } recordedVersion)
                 return recordedVersion;
         }
-        if (LocalAppInstaller.FindMainExecutable(path, binding) is { } entry)
-            return LocalAppInstaller.ReadExecutableVersion(Path.Combine(path, entry.Replace('/', Path.DirectorySeparatorChar)));
-        return null;
+        return LocalAppInstaller.ReadPortableVersion(path, binding);
     }
 
     internal GitHubBinding? FindBinding(string packageId) => GitHubBindingStore.FindByPackageId(packageId);

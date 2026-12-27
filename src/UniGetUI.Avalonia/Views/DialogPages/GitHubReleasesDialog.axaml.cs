@@ -492,6 +492,7 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
         remove.Click += async (_, _) =>
         {
             GitHubBindingStore.Remove(binding.PackageId);
+            GitHubLocalInstallStore.Remove(binding.PackageId);
             _bindingsChanged = true;
             Manager?.NotifyBindingsChanged();
             if (_editing is not null && string.Equals(_editing.PackageId, binding.PackageId, StringComparison.OrdinalIgnoreCase))
@@ -1584,6 +1585,8 @@ public partial class GitHubReleasesDialog : ImmersiveDialog
                 return;
             }
             GitHubBindingStore.Upsert(draft);
+            if (!GitHubInstallModes.IsLocal(draft.InstallKind))
+                GitHubLocalInstallStore.Remove(draft.PackageId);
             _bindingsChanged = true;
             Manager.NotifyBindingsChanged();
             ResetForm();

@@ -18,6 +18,9 @@ internal static class LocalAppInstaller
     /// <summary>Test seam: the files of the processes currently running, used to refuse an update that would hit locked files.</summary>
     internal static Func<IReadOnlyList<string>> RunningProcessPaths { get; set; } = ReadRunningProcessPaths;
 
+    /// <summary>Test seam: called after each file is copied into a portable folder, so a test can cancel mid-update.</summary>
+    internal static Action? OnPortableFileCopied { get; set; }
+
     public static async Task<OperationVeredict> ApplyAsync(GitHubFeedEntry entry, Action<string> log,
         Action<OperationProgress> progress, CancellationToken cancellationToken)
     {
@@ -152,11 +155,15 @@ internal static class LocalAppInstaller
                     created.Add(relative);
                 }
                 File.Copy(source, destination, overwrite: true);
+                OnPortableFileCopied?.Invoke();
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
         {
+            // Cancelling halfway must leave the folder as it was, not a mix of old and new files.
             RollBack(target, backupRoot, created, replaced);
+            if (ex is OperationCanceledException)
+                throw;
             throw new InvalidOperationException(
                 $"Could not update the files in {target}: {ex.Message} Close {binding.Name} and try again.", ex);
         }
@@ -203,17 +210,36 @@ internal static class LocalAppInstaller
     /// <summary>The program inside an extracted archive: the .exe named like the binding or its repository, else the shallowest one.</summary>
     internal static string? FindMainExecutable(string extractRoot, GitHubBinding binding)
     {
-        string[] executables = Directory.EnumerateFiles(extractRoot, "*.exe", SearchOption.AllDirectories).ToArray();
-        if (executables.Length == 0)
-            return null;
+        string? best = OrderedExecutables(extractRoot, binding).FirstOrDefault();
+        return best is null ? null : Path.GetRelativePath(extractRoot, best).Replace('\\', '/');
+    }
+
+    private static IEnumerable<string> OrderedExecutables(string root, GitHubBinding binding)
+    {
+        if (!Directory.Exists(root))
+            return [];
         string[] names = [binding.Name.Trim(), binding.RepoName.Trim()];
-        string best = executables
+        return Directory.EnumerateFiles(root, "*.exe", SearchOption.AllDirectories)
             .OrderBy(path => names.Any(name => name.Length > 0
                 && string.Equals(Path.GetFileNameWithoutExtension(path), name, StringComparison.OrdinalIgnoreCase)) ? 0 : 1)
-            .ThenBy(path => Path.GetRelativePath(extractRoot, path).Count(c => c is '\\' or '/'))
-            .ThenBy(path => path.Length)
-            .First();
-        return Path.GetRelativePath(extractRoot, best).Replace('\\', '/');
+            .ThenBy(path => Path.GetRelativePath(root, path).Count(c => c is '\\' or '/'))
+            .ThenBy(path => path.Length);
+    }
+
+    /// <summary>
+    /// The version of an existing portable folder: the first program file that states a real
+    /// version resource. A folder can hold a zero-version launcher next to the actual program
+    /// (md3Music has one), so unreadable or all-zero version resources are skipped instead of
+    /// settling on the launcher.
+    /// </summary>
+    internal static string? ReadPortableVersion(string root, GitHubBinding binding)
+    {
+        foreach (string executable in OrderedExecutables(root, binding))
+        {
+            if (ReadExecutableVersion(executable) is { } version)
+                return version;
+        }
+        return null;
     }
 
     /// <summary>The version resource of an executable, used when no receipt exists for an existing portable install.</summary>
