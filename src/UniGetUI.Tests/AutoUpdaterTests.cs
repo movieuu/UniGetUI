@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using UniGetUI.Avalonia.Infrastructure;
@@ -842,6 +844,124 @@ public sealed class AutoUpdaterTests
         }
         finally
         {
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+        }
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return Task.FromResult(respond(request));
+        }
+    }
+
+    [Fact]
+    public async Task ForkUpdateCheck_UsesTheStoredTokenAndFallsBackToTheReleasePageWhenTheApiIsRateLimited()
+    {
+        const string hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        StubHttpHandler handler = new(request =>
+        {
+            string url = request.RequestUri!.ToString();
+            if (url == "https://api.github.com/repos/movieuu/UniGetUI/releases/latest")
+                return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"message\":\"API rate limit exceeded\"}") };
+            if (url == "https://github.com/movieuu/UniGetUI/releases/latest")
+            {
+                HttpResponseMessage redirect = new(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("https://github.com/movieuu/UniGetUI/releases/tag/v2026.12.3");
+                return redirect;
+            }
+            if (url == "https://github.com/movieuu/UniGetUI/releases/download/v2026.12.3/UniGetUI.Installer.x64.exe.sha256")
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(hash + "\n") };
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        try
+        {
+            AvaloniaAutoUpdater.GitHubTokenSource = () => "test-token";
+            AvaloniaAutoUpdater.ForkHttpHandlerFactory = () => handler;
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+
+            AvaloniaAutoUpdater.UpdateCandidate candidate = await AvaloniaAutoUpdater.CheckForkReleasesForTestAsync();
+
+            Assert.Equal("2026.12.3", candidate.VersionName);
+            Assert.Equal(hash, candidate.InstallerHash);
+            Assert.Equal("https://github.com/movieuu/UniGetUI/releases/download/v2026.12.3/UniGetUI.Installer.x64.exe", candidate.InstallerDownloadUrl);
+            Assert.Equal("GitHubReleases", candidate.SourceName);
+            HttpRequestMessage apiRequest = Assert.Single(handler.Requests, r => r.RequestUri!.Host == "api.github.com");
+            Assert.Equal("Bearer", apiRequest.Headers.Authorization?.Scheme);
+            Assert.Equal("test-token", apiRequest.Headers.Authorization?.Parameter);
+            Assert.Contains(handler.Requests, r => r.RequestUri!.AbsolutePath == "/movieuu/UniGetUI/releases/latest");
+            Assert.Contains(handler.Requests, r => r.RequestUri!.AbsolutePath.EndsWith("UniGetUI.Installer.x64.exe.sha256", StringComparison.Ordinal));
+        }
+        finally
+        {
+            AvaloniaAutoUpdater.GitHubTokenSource = null;
+            AvaloniaAutoUpdater.ForkHttpHandlerFactory = null;
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+        }
+    }
+
+    [Fact]
+    public async Task ForkUpdateCheck_ExplainsTheRateLimitWhenBothTheApiAndTheReleasePageFail()
+    {
+        StubHttpHandler handler = new(request =>
+            request.RequestUri!.Host == "api.github.com"
+                ? new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"message\":\"API rate limit exceeded\"}") }
+                : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        try
+        {
+            AvaloniaAutoUpdater.GitHubTokenSource = () => null;
+            AvaloniaAutoUpdater.ForkHttpHandlerFactory = () => handler;
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AvaloniaAutoUpdater.CheckForkReleasesForTestAsync());
+
+            Assert.Contains("anonymous API limit", error.Message);
+            Assert.Contains("https://github.com/movieuu/UniGetUI/releases", error.Message);
+            Assert.All(handler.Requests, request => Assert.Null(request.Headers.Authorization));
+        }
+        finally
+        {
+            AvaloniaAutoUpdater.GitHubTokenSource = null;
+            AvaloniaAutoUpdater.ForkHttpHandlerFactory = null;
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+        }
+    }
+
+    [Fact]
+    public async Task ForkUpdateCheck_RequiresThePublishedChecksumOnTheReleasePageFallback()
+    {
+        StubHttpHandler handler = new(request =>
+        {
+            if (request.RequestUri!.Host == "api.github.com")
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            if (request.RequestUri.AbsolutePath == "/movieuu/UniGetUI/releases/latest")
+            {
+                HttpResponseMessage redirect = new(HttpStatusCode.Found);
+                redirect.Headers.Location = new Uri("https://github.com/movieuu/UniGetUI/releases/tag/v2026.12.3");
+                return redirect;
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        try
+        {
+            AvaloniaAutoUpdater.GitHubTokenSource = () => null;
+            AvaloniaAutoUpdater.ForkHttpHandlerFactory = () => handler;
+            AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                AvaloniaAutoUpdater.CheckForkReleasesForTestAsync());
+
+            Assert.Contains("UniGetUI.Installer.x64.exe.sha256", error.Message);
+        }
+        finally
+        {
+            AvaloniaAutoUpdater.GitHubTokenSource = null;
+            AvaloniaAutoUpdater.ForkHttpHandlerFactory = null;
             AvaloniaAutoUpdater.ForkReleaseJsonSource = null;
         }
     }

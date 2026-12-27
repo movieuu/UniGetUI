@@ -181,6 +181,13 @@ jobs:
           Compress-Archive -Path "InstallerExtras/ForceUniGetUIPortable" -DestinationPath "output/UniGetUI.x64.zip" -Update
           Get-ChildItem output | Format-Table Name, Length -AutoSize
 
+      - name: Write installer checksum
+        shell: pwsh
+        run: |
+          $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "output/UniGetUI.Installer.x64.exe").Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "output/UniGetUI.Installer.x64.exe.sha256" -Value $Hash -Encoding ascii -NoNewline
+          Write-Host "Installer SHA-256: $Hash"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -188,6 +195,7 @@ jobs:
           if-no-files-found: error
           path: |
             output/UniGetUI.Installer.x64.exe
+            output/UniGetUI.Installer.x64.exe.sha256
             output/UniGetUI.x64.zip
 
       - name: Publish GitHub Release
@@ -200,7 +208,7 @@ jobs:
           $Version = $env:RELEASE_VERSION.Trim().TrimStart('v', 'V')
           $Tag = "v$Version"
           $Repo = "${{ github.repository }}"
-          $Assets = @("output/UniGetUI.Installer.x64.exe", "output/UniGetUI.x64.zip")
+          $Assets = @("output/UniGetUI.Installer.x64.exe", "output/UniGetUI.Installer.x64.exe.sha256", "output/UniGetUI.x64.zip")
           $Notes = "Custom UniGetUI build from $Repo at ${{ github.sha }}.`n`nIncludes the GitHub Releases update source and the updates-list deduplication.`nThe installer is unsigned: Windows may warn about an unknown publisher."
 
           gh release view $Tag --repo $Repo --json tagName *> $null

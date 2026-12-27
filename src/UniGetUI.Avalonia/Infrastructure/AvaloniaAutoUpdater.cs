@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
@@ -16,6 +18,7 @@ using UniGetUI.Core.Data;
 using UniGetUI.Core.Logging;
 using UniGetUI.Core.SettingsEngine;
 using UniGetUI.Core.Tools;
+using UniGetUI.PackageEngine.Managers.GitHubReleasesManager.Internal;
 using UniGetUI.PackageOperations;
 using UniGetUI.Shared;
 
@@ -1859,6 +1862,8 @@ internal static partial class AvaloniaAutoUpdater
 
     // ------------------------------------------------------------------ update check sources
     private const string FORK_RELEASES_API_URL = "https://api.github.com/repos/movieuu/UniGetUI/releases/latest";
+    private const string FORK_RELEASES_PAGE_URL = "https://github.com/movieuu/UniGetUI/releases/latest";
+    private const string FORK_INSTALLER_DOWNLOAD_BASE = "https://github.com/movieuu/UniGetUI/releases/download/";
     private const string FORK_INSTALLER_ASSET_NAME = "UniGetUI.Installer.x64.exe";
     private const string FORK_UPDATE_SOURCE = "GitHubReleases";
 
@@ -1870,30 +1875,43 @@ internal static partial class AvaloniaAutoUpdater
     /// <summary>Test seam: replaces the HTTP fetch of the fork release JSON.</summary>
     internal static Func<Task<string>>? ForkReleaseJsonSource { get; set; }
 
+    /// <summary>Test seam: supplies the stored GitHub token for the update check. The token is never logged.</summary>
+    internal static Func<string?>? GitHubTokenSource { get; set; }
+
+    /// <summary>Test seam: replaces the HTTP handler used by the fork update check.</summary>
+    internal static Func<HttpMessageHandler>? ForkHttpHandlerFactory { get; set; }
+
     internal static Task<UpdateCandidate> CheckForkReleasesForTestAsync() =>
         CheckFromForkReleasesAsync(LoadUpdaterOverrides(), useBeta: false);
 
     /// <summary>
     /// This fork is updated from its own GitHub Releases (movieuu/UniGetUI) instead of the
     /// upstream productinfo feed, so the official release is never offered over a fork build.
+    /// The API call carries the stored GitHub token when there is one (60 requests per hour
+    /// anonymously, 5000 with a token); when the API still refuses (rate limit, outage), the
+    /// public release page is read instead, which does not use the API at all.
     /// </summary>
     private static async Task<UpdateCandidate> CheckFromForkReleasesAsync(UpdaterOverrides overrides, bool useBeta)
     {
         _ = useBeta; // the fork publishes only stable releases; /releases/latest excludes prereleases
-        LogUpdateDebug($"Checking updates via GitHub Releases: {FORK_RELEASES_API_URL}");
 
         string json;
         if (ForkReleaseJsonSource is { } source)
         {
+            LogUpdateDebug($"Checking updates via GitHub Releases: {FORK_RELEASES_API_URL}");
             json = await source();
         }
         else
         {
-            using HttpClient client = new(CreateHttpClientHandler(overrides));
-            client.Timeout = TimeSpan.FromSeconds(60);
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(CoreData.UserAgentString);
-            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-            json = await client.GetStringAsync(FORK_RELEASES_API_URL);
+            try
+            {
+                json = await FetchForkReleaseJsonAsync(overrides);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+            {
+                LogUpdateWarn($"The GitHub API update check failed ({ex.Message}); reading the release page instead.");
+                return await CheckFromForkReleasePageAsync(overrides, ex);
+            }
         }
 
         using JsonDocument document = JsonDocument.Parse(json);
@@ -1939,6 +1957,116 @@ internal static partial class AvaloniaAutoUpdater
             hash = hash["sha256:".Length..];
         }
 
+        return BuildForkCandidate(version, hash, url);
+    }
+
+    private static async Task<string> FetchForkReleaseJsonAsync(UpdaterOverrides overrides)
+    {
+        LogUpdateDebug($"Checking updates via GitHub Releases: {FORK_RELEASES_API_URL}");
+        using HttpClient client = CreateForkHttpClient(overrides);
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        ApplyForkGitHubToken(client);
+        return await client.GetStringAsync(FORK_RELEASES_API_URL);
+    }
+
+    /// <summary>
+    /// Reads the newest release without the GitHub API: the public /releases/latest page answers
+    /// with a redirect to /releases/tag/{tag}, and the installer's SHA-256 comes from the
+    /// {installer}.sha256 asset the release workflow publishes next to it.
+    /// </summary>
+    private static async Task<UpdateCandidate> CheckFromForkReleasePageAsync(UpdaterOverrides overrides, Exception apiError)
+    {
+        LogUpdateDebug($"Checking updates via the release page: {FORK_RELEASES_PAGE_URL}");
+        string tag;
+        try
+        {
+            using HttpClient client = CreateForkHttpClient(overrides, allowAutoRedirect: false);
+            using HttpResponseMessage response = await client.GetAsync(FORK_RELEASES_PAGE_URL, HttpCompletionOption.ResponseHeadersRead);
+            Uri? location = response.Headers.Location;
+            if (location is null)
+            {
+                throw new InvalidOperationException($"The release page did not redirect to a tag (HTTP {(int)response.StatusCode}).");
+            }
+            string path = location.IsAbsoluteUri
+                ? location.AbsolutePath
+                : new Uri(new Uri(FORK_RELEASES_PAGE_URL), location).AbsolutePath;
+            const string marker = "/releases/tag/";
+            int at = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (at < 0)
+            {
+                throw new InvalidOperationException($"The release page redirected to an unexpected address: {path}");
+            }
+            tag = Uri.UnescapeDataString(path[(at + marker.Length)..]).Trim('/');
+        }
+        catch (Exception fallbackError)
+        {
+            string hint = apiError is HttpRequestException { StatusCode: HttpStatusCode.Forbidden }
+                ? " GitHub's anonymous API limit is used up: download the latest release from https://github.com/movieuu/UniGetUI/releases, or add a GitHub token on the GitHub Releases settings page."
+                : "";
+            throw new InvalidOperationException(
+                $"The update check failed ({apiError.Message}) and the release page could not be read either ({fallbackError.Message}).{hint}",
+                apiError);
+        }
+
+        string version = tag.TrimStart('v', 'V');
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            throw new InvalidOperationException("The release page did not name a release tag.");
+        }
+        string url = FORK_INSTALLER_DOWNLOAD_BASE + Uri.EscapeDataString(tag) + "/" + FORK_INSTALLER_ASSET_NAME;
+        if (!IsSourceUrlAllowed(url, overrides.AllowUnsafeUrls))
+        {
+            throw new InvalidOperationException($"Installer URL is not allowed: {url}");
+        }
+        string hash = await FetchForkInstallerHashAsync(overrides, url);
+        return BuildForkCandidate(version, hash, url);
+    }
+
+    private static async Task<string> FetchForkInstallerHashAsync(UpdaterOverrides overrides, string installerUrl)
+    {
+        using HttpClient client = CreateForkHttpClient(overrides);
+        using HttpResponseMessage response = await client.GetAsync(installerUrl + ".sha256", HttpCompletionOption.ResponseHeadersRead);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException(
+                $"The release does not publish {FORK_INSTALLER_ASSET_NAME}.sha256 (HTTP {(int)response.StatusCode}).");
+        }
+        string text = (await response.Content.ReadAsStringAsync()).Trim();
+        string hash = text.Split([' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        if (hash.Length != 64 || !hash.All(Uri.IsHexDigit))
+        {
+            throw new InvalidOperationException($"The published checksum for {FORK_INSTALLER_ASSET_NAME} is not a SHA-256 hash.");
+        }
+        return hash.ToLowerInvariant();
+    }
+
+    private static HttpClient CreateForkHttpClient(UpdaterOverrides overrides, bool allowAutoRedirect = true)
+    {
+        HttpMessageHandler handler = ForkHttpHandlerFactory is { } factory ? factory() : CreateHttpClientHandler(overrides);
+        if (handler is HttpClientHandler httpHandler)
+        {
+            httpHandler.AllowAutoRedirect = allowAutoRedirect;
+        }
+        HttpClient client = new(handler, disposeHandler: true);
+        client.Timeout = TimeSpan.FromSeconds(60);
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(CoreData.UserAgentString);
+        return client;
+    }
+
+    private static void ApplyForkGitHubToken(HttpClient client)
+    {
+        string? token = (GitHubTokenSource ?? GitHubTokenStore.GetToken)();
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return;
+        }
+        // The stored token raises the GitHub API limit from 60 to 5000 requests per hour.
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+        LogUpdateDebug("Using the stored GitHub token for the update check.");
+    }
+
+    private static UpdateCandidate BuildForkCandidate(string version, string hash, string url)
+    {
         Version currentFallback = new(0, 0, 0, CoreData.BuildNumber);
         SemanticVersion current = AutoUpdaterHelpers.ParseUpdaterVersionOrFallback(
             CoreData.VersionName,
